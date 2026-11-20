@@ -224,6 +224,65 @@ pub(crate) fn decode_first_frame_rgba_cancellable(
     cap: u32,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<RgbaImage>> {
+    Ok(
+        decode_first_frame_rgba_reserving(path, cap, cancelled, |_| Ok(Some(())))?
+            .map(|(image, ())| image),
+    )
+}
+
+/// Native-resolution frames a first-frame decode may hold at once: the
+/// decoder's reference and reordering frames, and the source frame FFmpeg
+/// retains while it produces the scaled RGBA frame.
+const FIRST_FRAME_NATIVE_FRAMES: usize = 8;
+/// RGBA-sized copies of the scaled frame: FFmpeg's output frame, the packed
+/// image, a rotated copy, and the caller's texture conversion.
+const FIRST_FRAME_RGBA_COPIES: usize = 4;
+
+/// Peak bytes a first-frame decode may hold, given one native frame's size
+/// and the scaled output's dimensions.
+pub(crate) fn first_frame_decode_bytes(
+    native_frame_bytes: usize,
+    output_width: u32,
+    output_height: u32,
+) -> usize {
+    let rgba = (output_width as usize)
+        .saturating_mul(output_height as usize)
+        .saturating_mul(4);
+    native_frame_bytes
+        .saturating_mul(FIRST_FRAME_NATIVE_FRAMES)
+        .saturating_add(rgba.saturating_mul(FIRST_FRAME_RGBA_COPIES))
+}
+
+/// Bytes of one decoded frame in its native pixel format.
+fn native_frame_bytes(format: Pixel, width: u32, height: u32) -> usize {
+    let (Ok(c_width), Ok(c_height)) = (i32::try_from(width), i32::try_from(height)) else {
+        return usize::MAX;
+    };
+    // SAFETY: av_image_get_buffer_size only computes a size from its
+    // arguments and returns a negative error for invalid ones.
+    let bytes =
+        unsafe { ffmpeg::ffi::av_image_get_buffer_size(format.into(), c_width, c_height, 1) };
+    usize::try_from(bytes)
+        .ok()
+        .filter(|bytes| *bytes > 0)
+        // An unknown format: assume 16-bit 4:4:4 with alpha.
+        .unwrap_or_else(|| {
+            (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(8)
+        })
+}
+
+/// Decode the first video frame, reserving memory once the stream's size is
+/// known rather than before the file is opened. `reserve` receives the peak
+/// bytes the decode may hold and returns a permit that is handed back with
+/// the frame, or `None` if cancelled while waiting.
+pub(crate) fn decode_first_frame_rgba_reserving<P>(
+    path: &Path,
+    cap: u32,
+    cancelled: &impl Fn() -> bool,
+    reserve: impl FnOnce(usize) -> Result<Option<P>>,
+) -> Result<Option<(RgbaImage, P)>> {
     if cancelled() {
         return Ok(None);
     }
@@ -237,6 +296,24 @@ pub(crate) fn decode_first_frame_rgba_cancellable(
         return Ok(None);
     }
     let mut setup = open_video_setup(&mut input, cap)?;
+    let (output_width, output_height) = capped_dimensions_with_aspect(
+        setup.decoder.width(),
+        setup.decoder.height(),
+        cap,
+        setup.decoder.aspect_ratio(),
+    );
+    let bytes = first_frame_decode_bytes(
+        native_frame_bytes(
+            setup.decoder.format(),
+            setup.decoder.width(),
+            setup.decoder.height(),
+        ),
+        output_width,
+        output_height,
+    );
+    let Some(permit) = reserve(bytes)? else {
+        return Ok(None);
+    };
 
     for (stream, packet) in input.packets() {
         if cancelled() {
@@ -247,7 +324,7 @@ pub(crate) fn decode_first_frame_rgba_cancellable(
         }
         setup.decoder.send_packet(&packet)?;
         if let Some(frame) = receive_scaled_video_frame(&mut setup)? {
-            return Ok((!cancelled()).then_some(frame.image));
+            return Ok((!cancelled()).then_some((frame.image, permit)));
         }
     }
 
@@ -256,7 +333,7 @@ pub(crate) fn decode_first_frame_rgba_cancellable(
     }
     setup.decoder.send_eof()?;
     if let Some(frame) = receive_scaled_video_frame(&mut setup)? {
-        return Ok((!cancelled()).then_some(frame.image));
+        return Ok((!cancelled()).then_some((frame.image, permit)));
     }
 
     Err(anyhow!("no decodable video frames in {}", path.display()))
@@ -916,6 +993,46 @@ fn usable_channel_layout(layout: ChannelLayout, channels: u16) -> ChannelLayout 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_frame_reservation_follows_the_stream_size() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("small.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x32:d=0.2",
+                "-frames:v",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&path)
+            .status()
+            .expect("FFmpeg is required for the video tests");
+        assert!(status.success(), "FFmpeg failed to generate the test video");
+        let mut reserved = None;
+
+        let (image, ()) = decode_first_frame_rgba_reserving(&path, 16, &|| false, |bytes| {
+            reserved = Some(bytes);
+            Ok(Some(()))
+        })
+        .unwrap()
+        .unwrap();
+
+        // One 64x32 yuv420p frame is 64 * 32 * 1.5 bytes.
+        assert_eq!(reserved, Some(first_frame_decode_bytes(3072, 16, 8)));
+        assert_eq!((image.width(), image.height()), (16, 8));
+        // Cancelled while waiting for memory: no frame, no error.
+        let waited = decode_first_frame_rgba_reserving(&path, 16, &|| false, |_| Ok(None::<()>));
+        assert!(waited.unwrap().is_none());
+    }
 
     #[test]
     fn mailbox_keeps_latest_frame_and_terminal_without_accepting_old_playback() {

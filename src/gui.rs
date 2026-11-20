@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -37,17 +37,18 @@ use crate::{
     },
     delete,
     refresh::{
-        BrowserRefreshScope, MediaRefreshOutput, MediaRefreshScope, MetadataResult,
-        MetadataService, ReadJob, ReadOutput, RefreshResult, RefreshService, same_scanned_file,
+        BrowserRefreshScope, MediaRefreshOutput, MediaRefreshScope, MediaStreamUpdate,
+        MetadataResult, MetadataService, ReadJob, ReadOutput, RefreshResult, RefreshService,
+        ScanProgress, StreamCompletion, StreamFailure, TimeSortRefinement, same_scanned_file,
     },
-    scanner::{ScanOptions, scan_directory, scan_files},
+    scanner::{ScanOptions, scan_files},
     sorter,
     state::{
         AppState, BrowserEntry, BrowserEntryKind, BrowserPaneFocus, BrowserState, MediaEntry,
         MediaKind, MediaMode, SortMode, ViewMode, ZoomMode,
     },
     video,
-    watcher::{MediaWatcher, WatchMessage, WatchPath, path_is_within},
+    watcher::{ChangedPath, MediaWatcher, WatchMessage, WatchPath, WatchStatus, path_is_within},
 };
 
 #[cfg(test)]
@@ -68,10 +69,14 @@ const THUMB_CACHE_ENTRIES: usize = 1024;
 const PREVIEW_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const THUMB_CACHE_BYTES: usize = 192 * 1024 * 1024;
 const DECODE_QUEUE_CAPACITY: usize = 48;
-const DECODE_RESULT_CAPACITY: usize = 8;
-/// Keep image conversion and GPU texture creation from monopolizing a frame.
-/// Decoding remains parallel, but uploads are deliberately paced on the UI thread.
-const DECODE_UPLOADS_PER_FRAME: usize = 1;
+const DECODE_RESULT_CAPACITY: usize = 32;
+/// Decoded textures handed to egui per frame. egui uploads every texture a
+/// frame creates before presenting it, so uploads are paced by bytes (a
+/// screenful of thumbnails fits in one frame; a large preview gets a frame
+/// to itself) and by the CPU time spent here. At least one result is taken
+/// per frame, however large, so a big preview is never starved.
+const UPLOAD_BYTES_PER_FRAME: usize = 32 * 1024 * 1024;
+const UPLOAD_TIME_PER_FRAME: Duration = Duration::from_millis(4);
 /// Grid cell edge in points.
 const CELL: f32 = 168.0;
 /// Extra grid rows to decode above/below the viewport for smooth scrolling.
@@ -83,6 +88,64 @@ const BROWSER_APPLY_DEBOUNCE_SECONDS: f64 = 0.12;
 const VIDEO_PROGRESS_OVERLAY_SECONDS: f64 = 2.0;
 const VIDEO_PROGRESS_OVERLAY_FADE_SECONDS: f32 = 0.18;
 const PREVIEW_PAN_STEP: f32 = 80.0;
+/// UI frames longer than this are logged at `warn` with the time each phase
+/// took, so a stall reported from the field shows where the UI thread was.
+const SLOW_FRAME: Duration = Duration::from_millis(100);
+
+/// Times the phases of one UI frame.
+struct FrameProfiler {
+    start: Instant,
+    last: Instant,
+    phases: Vec<(&'static str, Duration)>,
+}
+
+impl FrameProfiler {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            start: now,
+            last: now,
+            phases: Vec::with_capacity(24),
+        }
+    }
+
+    /// Close the phase that ran since the previous mark.
+    fn mark(&mut self, phase: &'static str) {
+        let now = Instant::now();
+        self.phases.push((phase, now - self.last));
+        self.last = now;
+    }
+
+    fn finish(self, entries: usize) -> Option<String> {
+        slow_frame_report(self.start.elapsed(), &self.phases, entries)
+    }
+}
+
+/// A one-line breakdown of a frame that took at least [`SLOW_FRAME`], listing
+/// the phases that took a millisecond or more, slowest first.
+fn slow_frame_report(
+    total: Duration,
+    phases: &[(&'static str, Duration)],
+    entries: usize,
+) -> Option<String> {
+    if total < SLOW_FRAME {
+        return None;
+    }
+    let mut slow = phases
+        .iter()
+        .filter(|(_, elapsed)| *elapsed >= Duration::from_millis(1))
+        .collect::<Vec<_>>();
+    slow.sort_by_key(|(_, elapsed)| std::cmp::Reverse(*elapsed));
+    let breakdown = slow
+        .iter()
+        .map(|(phase, elapsed)| format!("{phase}={:.1}ms", elapsed.as_secs_f64() * 1000.0))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!(
+        "slow UI frame: {:.1}ms with {entries} media entries; {breakdown}",
+        total.as_secs_f64() * 1000.0
+    ))
+}
 
 fn request_background_repaint(enabled: &AtomicBool, request_repaint: impl FnOnce()) {
     if enabled.load(Ordering::Relaxed) {
@@ -154,6 +217,9 @@ impl TexKey {
 
 struct DecodeRequest {
     key: TexKey,
+    /// Where the entry was in the view when requested; checked first when
+    /// the result arrives, so matching it to the view is usually O(1).
+    index: usize,
     /// Longest edge to decode at: the variant cap, bounded by the GPU's
     /// largest texture so actual-size images can always be uploaded.
     cap: u32,
@@ -162,6 +228,7 @@ struct DecodeRequest {
 
 struct DecodeResult {
     key: TexKey,
+    index: usize,
     work_epoch: u64,
     image: std::result::Result<egui::ColorImage, String>,
     _memory_permit: Option<DecodeMemoryPermit>,
@@ -270,9 +337,7 @@ impl DecodeService {
         let work_epoch = Arc::new(AtomicU64::new(0));
         let memory_budget = DecodeMemoryBudget::new(decode_memory_limit());
         let repaint: Arc<Mutex<video::RepaintSignal>> = Arc::new(Mutex::new(Arc::new(|| {})));
-        let workers = thread::available_parallelism()
-            .map(|count| count.get().clamp(2, 6))
-            .unwrap_or(2);
+        let workers = decode_worker_count(thread::available_parallelism().ok());
         for _ in 0..workers {
             let job_rx = job_rx.clone();
             let result_tx = result_tx.clone();
@@ -298,64 +363,14 @@ impl DecodeService {
                     if cancelled() {
                         continue;
                     }
-                    let reservation = match decode_memory_reservation(
-                        &job.key,
-                        job.cap,
-                        memory_budget.capacity,
-                    ) {
-                        Ok(reservation) => reservation,
-                        Err(error) => {
-                            publish(DecodeResult {
-                                key: job.key,
-                                work_epoch: job.work_epoch,
-                                image: Err(error),
-                                _memory_permit: None,
-                            });
-                            continue;
-                        }
-                    };
-                    if cancelled() {
+                    let Some((image, memory_permit)) = run_decode(&job, &memory_budget, &cancelled)
+                    else {
                         continue;
-                    }
-                    let memory_permit =
-                        match memory_budget.acquire_cancellable(reservation, &cancelled) {
-                            Ok(Some(permit)) => permit,
-                            Ok(None) => continue,
-                            Err(error) => {
-                                publish(DecodeResult {
-                                    key: job.key,
-                                    work_epoch: job.work_epoch,
-                                    image: Err(error.to_string()),
-                                    _memory_permit: None,
-                                });
-                                continue;
-                            }
-                        };
-                    if cancelled() {
-                        continue;
-                    }
-                    let decoded = match &job.key.media_kind {
-                        MediaKind::Image(_) => {
-                            decode_rgba_capped_cancellable(&job.key.path, job.cap, &cancelled)
-                        }
-                        MediaKind::Video(_) => video::decode_first_frame_rgba_cancellable(
-                            &job.key.path,
-                            job.cap,
-                            &cancelled,
-                        ),
-                    };
-                    if cancelled() {
-                        continue;
-                    }
-                    let image = match decoded {
-                        Ok(Some(image)) => Ok(color_image_from_rgba(image)),
-                        Ok(None) => continue,
-                        Err(error) => Err(format!("{error:#}")),
                     };
                     tracing::debug!(path = %job.key.path.display(), ok = image.is_ok(), "decoded");
-                    let memory_permit = image.is_ok().then_some(memory_permit);
                     publish(DecodeResult {
                         key: job.key,
+                        index: job.index,
                         work_epoch: job.work_epoch,
                         image,
                         _memory_permit: memory_permit,
@@ -375,12 +390,14 @@ impl DecodeService {
     fn request(
         &self,
         key: TexKey,
+        index: usize,
         max_texture_side: u32,
     ) -> Result<(), flume::TrySendError<DecodeRequest>> {
         let work_epoch = self.work_epoch.load(Ordering::Relaxed);
         let cap = key.variant.cap().min(max_texture_side.max(1));
         self.job_tx.try_send(DecodeRequest {
             key,
+            index,
             cap,
             work_epoch,
         })
@@ -396,23 +413,69 @@ impl DecodeService {
     }
 }
 
+/// Decode is CPU-bound, so use every core but one, which stays free for the
+/// UI thread, the scan and video playback. Memory is bounded by the shared
+/// decode budget, not by the worker count; the upper bound only limits
+/// contention on very wide machines.
+fn decode_worker_count(available: Option<NonZeroUsize>) -> usize {
+    available
+        .map(|count| count.get().saturating_sub(1).clamp(2, 12))
+        .unwrap_or(2)
+}
+
 /// Whether two entries describe the same scanned file on disk.
 fn same_file(left: &MediaEntry, right: &MediaEntry) -> bool {
     left.path == right.path && same_scanned_file(left, right)
 }
 
-fn decode_memory_reservation(
-    key: &TexKey,
-    cap: u32,
-    budget_capacity: usize,
-) -> std::result::Result<usize, String> {
-    match &key.media_kind {
+/// Decode one request under the shared memory budget, returning the image
+/// (or error) with the permit that stays reserved until it is uploaded.
+/// `None` means the work was cancelled.
+fn run_decode(
+    job: &DecodeRequest,
+    budget: &Arc<DecodeMemoryBudget>,
+    cancelled: &impl Fn() -> bool,
+) -> Option<(
+    std::result::Result<egui::ColorImage, String>,
+    Option<DecodeMemoryPermit>,
+)> {
+    let decoded = match &job.key.media_kind {
         MediaKind::Image(_) => {
-            estimated_color_image_decode_bytes(&key.path, cap).map_err(|error| format!("{error:#}"))
+            let reservation = match estimated_color_image_decode_bytes(&job.key.path, job.cap) {
+                Ok(reservation) => reservation,
+                Err(error) => return Some((Err(format!("{error:#}")), None)),
+            };
+            if cancelled() {
+                return None;
+            }
+            let permit = match budget.acquire_cancellable(reservation, cancelled) {
+                Ok(Some(permit)) => permit,
+                Ok(None) => return None,
+                Err(error) => return Some((Err(error.to_string()), None)),
+            };
+            if cancelled() {
+                return None;
+            }
+            decode_rgba_capped_cancellable(&job.key.path, job.cap, cancelled)
+                .map(|image| image.map(|image| (image, permit)))
         }
         // FFmpeg may retain a native-resolution source frame while producing
-        // the scaled RGBA frame, so video decode is serialized at full budget.
-        MediaKind::Video(_) => Ok(budget_capacity),
+        // the scaled RGBA frame, so the reservation covers the stream's native
+        // frames, which are known only once it is open. A stream larger than
+        // the whole budget decodes alone rather than failing.
+        MediaKind::Video(_) => {
+            video::decode_first_frame_rgba_reserving(&job.key.path, job.cap, cancelled, |bytes| {
+                Ok(budget.acquire_cancellable(bytes.clamp(1, budget.capacity), cancelled)?)
+            })
+        }
+    };
+    if cancelled() {
+        return None;
+    }
+    match decoded {
+        Ok(Some((image, permit))) => Some((Ok(color_image_from_rgba(image)), Some(permit))),
+        Ok(None) => None,
+        Err(error) => Some((Err(format!("{error:#}")), None)),
     }
 }
 
@@ -471,11 +534,6 @@ impl TextureCache {
                 .saturating_sub(texture_byte_len(&evicted));
         }
     }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.resident_bytes = 0;
-    }
 }
 
 fn texture_byte_len(handle: &egui::TextureHandle) -> usize {
@@ -509,6 +567,14 @@ struct GuiApp {
     browser_apply_deadline: Option<f64>,
     last_visible_rows: std::ops::Range<usize>,
     scroll_to_current: bool,
+    /// The selection was not chosen by the user: the view put it there (the
+    /// first entry a scan found, say). A reorder of the view then selects
+    /// the new first entry instead of keeping this one. Moving the
+    /// selection, opening, queueing or playing clears it; a new view that
+    /// does not carry a chosen entry over sets it again. Scrolling does not:
+    /// a reorder replaces what is on screen anyway, and keeping an entry the
+    /// user never picked would leave the view somewhere arbitrary.
+    selection_automatic: bool,
     fullscreen: bool,
     window_focused: bool,
     active_video: Option<ActiveVideo>,
@@ -533,6 +599,16 @@ struct GuiApp {
     live_refresh_repaint_enabled: Arc<AtomicBool>,
     watcher: Option<MediaWatcher>,
     watcher_error: Option<String>,
+    /// Folders the latest scan of the view listed; live watching registers
+    /// exactly these and event filtering uses them to recognise folders.
+    scanned_tree: ScannedTree,
+    /// The watch set last handed to the watcher, so a set is sent once per
+    /// change and a failing registration is not retried every frame.
+    watch_signature: Option<WatchSignature>,
+    /// The next watch replacement follows a live refresh that found new
+    /// folders, so ask for one more refresh once they are watched.
+    watch_rescan_new: bool,
+    last_watch_status: WatchStatus,
     refresh: Option<RefreshService>,
     metadata: Option<MetadataService>,
     /// Entry whose info-overlay metadata is being read, or whose read failed;
@@ -540,6 +616,16 @@ struct GuiApp {
     metadata_inflight: Option<MediaEntry>,
     metadata_failed: Option<MediaEntry>,
     pending_read: Option<PendingRead>,
+    /// The entries are a completed scan of the view. A view whose scan was
+    /// interrupted is partial, so it is rescanned rather than reused.
+    view_complete: bool,
+    /// A time sort produced the current order; its EXIF refinement, tagged
+    /// with this read generation, may still reorder it once.
+    time_sort_refinement: Option<u64>,
+    /// The sort mode was chosen explicitly (`--sort` or the sort keys), so
+    /// toggling recursion keeps it.
+    sort_explicit: bool,
+    launch_plan: Option<LaunchPlan>,
     read_generation: u64,
     read_inflight: bool,
     media_refresh_generation: u64,
@@ -553,15 +639,100 @@ struct PendingRead {
     effect: ReadEffect,
 }
 
+/// The entries a grid shows, by cell.
+enum GridSlots {
+    /// Every entry, cell `i` showing entry `i`.
+    All(usize),
+    /// Only these entries.
+    Queued(Vec<usize>),
+}
+
+impl GridSlots {
+    fn len(&self) -> usize {
+        match self {
+            Self::All(len) => *len,
+            Self::Queued(indices) => indices.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, slot: usize) -> Option<usize> {
+        match self {
+            Self::All(len) => (slot < *len).then_some(slot),
+            Self::Queued(indices) => indices.get(slot).copied(),
+        }
+    }
+
+    fn slot_of(&self, index: usize) -> Option<usize> {
+        match self {
+            Self::All(len) => (index < *len).then_some(index),
+            Self::Queued(indices) => indices.iter().position(|&queued| queued == index),
+        }
+    }
+}
+
+/// The folders a scan of `root` listed.
+#[derive(Default)]
+struct ScannedTree {
+    root: Option<ScanOptions>,
+    directories: HashSet<PathBuf>,
+    /// Bumped whenever `directories` changes, so the watch set is rebuilt
+    /// only then.
+    version: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WatchSignature {
+    base: Vec<WatchPath>,
+    tree_version: Option<u64>,
+}
+
+/// Linux's inotify registers one watch per folder, and notify's recursive
+/// mode walks the whole tree, hidden folders and symlinked trees included,
+/// to do it. Watching each folder the scan lists keeps the set exact. Other
+/// platforms watch a tree natively and cheaply.
+const PER_FOLDER_WATCHES: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
 enum ReadEffect {
     Browse {
         browser: BrowserState,
         preferred: Option<PathBuf>,
+        /// `preferred` is a file the user chose (the launch file); see
+        /// [`ViewLoad::preferred_chosen`].
+        preferred_chosen: bool,
         force_reload: bool,
+        /// Shown instead if the listing fails, so an unreadable browser folder
+        /// at launch still opens the requested media.
+        fallback: Option<ViewLoad>,
     },
+    /// A view scan queued or running whose results are not shown yet. The
+    /// old view stays (with media actions disabled) until the scan starts.
     Load(ViewLoad),
+    /// A view scan whose results are being shown as they stream in.
+    Streaming(ScanView),
     SortMedia(SortMode),
     SortBrowser(SortMode),
+}
+
+/// The state of a view whose scan is still streaming in.
+struct ScanView {
+    /// The sort the scan was started with. Entries arrive in this sort's
+    /// final order, or in scan order if it cannot be streamed.
+    sort_mode: SortMode,
+    /// An entry shown before the scan reached it (the requested file, or the
+    /// selected entry of a rescan), so it stays visible and selected while
+    /// its folder loads. Entries the scan finds before it go in front of it,
+    /// so until the scan reaches it, it is the last entry. Its position is
+    /// read from that rather than stored: entries can be deleted mid-scan.
+    provisional: Option<PathBuf>,
+    progress: ScanProgress,
+    /// Queued deletions cleared when this view replaced the previous one.
+    cleared_queue: usize,
+    /// Folders this scan listed, for the final watch set.
+    directories: HashSet<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -569,6 +740,11 @@ struct ViewLoad {
     directory: PathBuf,
     selected_files: Option<IndexSet<PathBuf>>,
     preferred: Option<PathBuf>,
+    /// `preferred` is an entry the user chose (the file launched on or
+    /// picked in the browser), so it stays selected through reorders.
+    /// Otherwise a kept entry stays chosen only if it was the old view's
+    /// chosen selection.
+    preferred_chosen: bool,
     required_file: Option<PathBuf>,
     mode: ViewMode,
     target: PathBuf,
@@ -623,6 +799,7 @@ impl GuiApp {
             browser_apply_deadline: None,
             last_visible_rows: 0..0,
             scroll_to_current: false,
+            selection_automatic: true,
             fullscreen: false,
             window_focused: true,
             active_video: None,
@@ -644,11 +821,19 @@ impl GuiApp {
             live_refresh_repaint_enabled: Arc::new(AtomicBool::new(true)),
             watcher: None,
             watcher_error: None,
+            scanned_tree: ScannedTree::default(),
+            watch_signature: None,
+            watch_rescan_new: false,
+            last_watch_status: WatchStatus::default(),
             refresh: None,
             metadata: None,
             metadata_inflight: None,
             metadata_failed: None,
             pending_read: None,
+            view_complete: true,
+            time_sort_refinement: None,
+            sort_explicit: false,
+            launch_plan: None,
             read_generation: 0,
             read_inflight: false,
             media_refresh_generation: 0,
@@ -731,10 +916,21 @@ impl GuiApp {
         let output = match result {
             Ok(output) => output,
             Err(error) => {
-                if matches!(read.effect, ReadEffect::Load(_)) {
-                    self.right_pane_error = Some(format!("Failed to scan media\n{error}"));
+                match read.effect {
+                    ReadEffect::Load(_) => {
+                        self.right_pane_error = Some(format!("Failed to scan media\n{error}"));
+                        self.status = format!("load failed: {error}");
+                    }
+                    ReadEffect::Browse {
+                        fallback: Some(load),
+                        ..
+                    } => {
+                        tracing::warn!(%error, "browser view unavailable at launch");
+                        self.queue_view(load);
+                        self.status = format!("browser failed: {error}");
+                    }
+                    _ => self.status = format!("load failed: {error}"),
                 }
-                self.status = format!("load failed: {error}");
                 return;
             }
         };
@@ -743,7 +939,9 @@ impl GuiApp {
                 ReadEffect::Browse {
                     mut browser,
                     preferred,
+                    preferred_chosen,
                     force_reload,
+                    ..
                 },
                 ReadOutput::Browser(entries),
             ) => {
@@ -752,50 +950,18 @@ impl GuiApp {
                     preferred_browser_index(&entries, preferred.as_ref().or(remembered), 0);
                 browser.entries = entries;
                 browser.remember_current_selection();
-                self.load_browser_preview(browser, force_reload);
-            }
-            (ReadEffect::Load(load), ReadOutput::Media(entries)) => {
-                if load
-                    .required_file
-                    .as_ref()
-                    .is_some_and(|path| !entries.iter().any(|e| &e.path == path))
-                {
-                    self.right_pane_error =
-                        Some("Selected file is no longer available after rescanning".to_owned());
-                    self.status = "selected file disappeared".to_owned();
-                    return;
-                }
-                let queued = self.state.queue_count();
-                self.invalidate_decodes();
-                self.state.delete_queue.clear();
-                self.state.directory = load.directory;
-                self.state.selected_files = load.selected_files;
-                self.state.mode = load.mode;
-                self.empty_media_target = load.target;
-                self.state
-                    .set_entries_preserving_current(entries, load.preferred);
-                if let Some(browser) = load.browser {
-                    self.state.browser = Some(browser);
-                }
-                self.right_pane_error = None;
-                self.status = if self.state.entries.is_empty() {
-                    empty_media_status(&self.empty_media_target)
-                } else {
-                    format!("scanned {} media files", self.state.entries.len())
-                };
-                if queued > 0 {
-                    self.status
-                        .push_str(&format!("; cleared {queued} queued deletion(s)"));
-                }
-                self.sync_browser_to_current_path();
-                self.scroll_to_current = true;
+                let chosen = preferred_chosen && browser.selected_path() == preferred;
+                self.load_browser_preview(browser, force_reload, chosen);
             }
             (ReadEffect::SortMedia(mode), ReadOutput::Media(entries)) => {
                 let current = self.state.current_path();
                 self.state.sort_mode = mode;
-                self.state.set_entries_preserving_current(entries, current);
-                self.sync_browser_to_current_path();
-                self.scroll_to_current = true;
+                self.state
+                    .set_entries_preserving_current(entries, current.clone());
+                if sorter::is_time_sort(mode) {
+                    self.time_sort_refinement = Some(generation);
+                }
+                self.reselect(current);
                 self.status = format!("sort: {mode:?}");
             }
             (ReadEffect::SortBrowser(mode), ReadOutput::Browser(entries)) => {
@@ -815,6 +981,17 @@ impl GuiApp {
         directory: PathBuf,
         preferred: Option<PathBuf>,
         force_reload: bool,
+    ) {
+        self.queue_browser_with_fallback(directory, preferred, false, force_reload, None);
+    }
+
+    fn queue_browser_with_fallback(
+        &mut self,
+        directory: PathBuf,
+        preferred: Option<PathBuf>,
+        preferred_chosen: bool,
+        force_reload: bool,
+        fallback: Option<ViewLoad>,
     ) {
         let (remembered_selection, sort_mode) = self
             .state
@@ -842,12 +1019,63 @@ impl GuiApp {
             ReadEffect::Browse {
                 browser,
                 preferred,
+                preferred_chosen,
                 force_reload,
+                fallback,
             },
         );
     }
 
-    fn load_browser_preview(&mut self, browser: BrowserState, force_reload: bool) {
+    /// Begin the launch's first load, once the window exists.
+    fn start_launch_load(&mut self) {
+        let Some(plan) = self.launch_plan.take() else {
+            return;
+        };
+        let load = ViewLoad {
+            directory: self.state.directory.clone(),
+            selected_files: self.state.selected_files.clone(),
+            preferred: plan.initial_file.clone(),
+            preferred_chosen: plan.initial_file.is_some(),
+            required_file: None,
+            mode: self.state.mode,
+            target: self.empty_media_target.clone(),
+            browser: None,
+        };
+        match plan.browser_target {
+            Some(target) => self.queue_browser_with_fallback(
+                listed_directory_for_target(&target),
+                Some(target),
+                plan.initial_file.is_some(),
+                false,
+                Some(load),
+            ),
+            None if !self.state.entries.is_empty() => {
+                // The requested file is already shown; there is no previous
+                // view to keep, so its folder streams in around it at once.
+                // The user named it, so it stays selected through the sort.
+                self.cancel_read();
+                self.selection_automatic = false;
+                let provisional = self.state.current_path();
+                self.begin_streaming(
+                    ReadJob::Media {
+                        scope: self.media_refresh_scope(),
+                        sort_mode: self.state.sort_mode,
+                        locale: self.locale.clone(),
+                        required_file: None,
+                    },
+                    self.state.sort_mode,
+                    provisional,
+                    0,
+                );
+                self.resume_read();
+            }
+            None => self.queue_view(load),
+        }
+    }
+
+    /// Show the browser's selected entry in the right pane. `chosen` says
+    /// the user chose that entry, rather than the browser defaulting to it.
+    fn load_browser_preview(&mut self, browser: BrowserState, force_reload: bool, chosen: bool) {
         let selected = browser.entries.get(browser.selected_index).cloned();
         match selected {
             Some(entry) if entry.kind == BrowserEntryKind::UnsupportedFile => {
@@ -859,7 +1087,7 @@ impl GuiApp {
                 self.status = "unsupported file".to_owned();
             }
             Some(entry) if matches!(entry.kind, BrowserEntryKind::Media(_)) => {
-                self.queue_file(entry.path, force_reload, Some(browser));
+                self.queue_file(entry.path, force_reload, Some(browser), chosen);
             }
             entry => {
                 let directory = entry
@@ -878,6 +1106,7 @@ impl GuiApp {
             directory: directory.clone(),
             selected_files: None,
             preferred,
+            preferred_chosen: false,
             required_file: None,
             mode: ViewMode::Grid,
             target: directory,
@@ -899,21 +1128,469 @@ impl GuiApp {
                 extensions: self.state.extensions.clone(),
             })
         };
+        let required_file = load.required_file.clone();
         self.begin_read(
             ReadJob::Media {
                 scope,
                 sort_mode: self.state.sort_mode,
                 locale: self.locale.clone(),
+                required_file,
             },
             ReadEffect::Load(load),
         );
     }
 
-    fn queue_file(&mut self, path: PathBuf, force_reload: bool, browser: Option<BrowserState>) {
+    /// Whether a view scan is queued or streaming.
+    fn media_stream_pending(&self) -> bool {
+        self.pending_read.as_ref().is_some_and(|read| {
+            matches!(read.effect, ReadEffect::Load(_) | ReadEffect::Streaming(_))
+        })
+    }
+
+    /// Whether a view scan is streaming into the shown view.
+    fn stream_active(&self) -> bool {
+        self.pending_read
+            .as_ref()
+            .is_some_and(|read| matches!(read.effect, ReadEffect::Streaming(_)))
+    }
+
+    fn scan_view_mut(&mut self) -> Option<&mut ScanView> {
+        match self.pending_read.as_mut().map(|read| &mut read.effect) {
+            Some(ReadEffect::Streaming(scan)) => Some(scan),
+            _ => None,
+        }
+    }
+
+    fn handle_stream_update(&mut self, mut update: MediaStreamUpdate) {
+        if update.generation != self.read_generation {
+            return;
+        }
+        let Some(read) = self.pending_read.as_ref() else {
+            return;
+        };
+        if matches!(read.effect, ReadEffect::Load(_)) {
+            if !update.started
+                && let Some(Err(failure)) = update.completion.take()
+            {
+                // The scan never started, so the previous view stays.
+                self.pending_read = None;
+                self.read_inflight = false;
+                match failure {
+                    StreamFailure::RequiredFileMissing => {
+                        self.right_pane_error = Some(
+                            "Selected file is no longer available after rescanning".to_owned(),
+                        );
+                        self.status = "selected file disappeared".to_owned();
+                    }
+                    StreamFailure::Failed(error) => {
+                        self.right_pane_error = Some(format!("Failed to scan media\n{error}"));
+                        self.status = format!("load failed: {error}");
+                    }
+                }
+                self.sync_work_suspension_state();
+                return;
+            }
+            let Some(PendingRead {
+                job,
+                effect: ReadEffect::Load(load),
+            }) = self.pending_read.take()
+            else {
+                unreachable!("checked above");
+            };
+            self.commit_stream(job, load, update.provisional.take());
+        }
+        if !self.stream_active() {
+            return;
+        }
+        if let Some(provisional) = update.provisional.take() {
+            self.refresh_provisional(provisional);
+        }
+        self.append_stream_entries(std::mem::take(&mut update.entries));
+        self.add_stream_directories(std::mem::take(&mut update.directories));
+        if let Some(scan) = self.scan_view_mut() {
+            scan.progress = update.progress;
+        }
+        if let Some(completion) = update.completion.take() {
+            self.finish_stream(update.generation, completion);
+        } else if let Some(delta) = self.pending_live_navigation.take() {
+            self.move_by(delta);
+        }
+    }
+
+    /// Show the view a scan is producing, replacing the previous one. Like
+    /// any rescan this clears the delete queue: what was queued must be
+    /// reviewed in the new view and queued again.
+    fn commit_stream(&mut self, job: ReadJob, load: ViewLoad, provisional: Option<MediaEntry>) {
+        // Tests hold a load back by wrapping its job; the worker has already
+        // released it by the time the scan reports anything.
+        #[cfg(test)]
+        let job = match job {
+            ReadJob::Blocked { job, .. } | ReadJob::Gated { job, .. } => *job,
+            job => job,
+        };
+        let ReadJob::Media { sort_mode, .. } = &job else {
+            unreachable!("a view load reads media");
+        };
+        let sort_mode = *sort_mode;
+        let kept = provisional.or_else(|| {
+            let preferred = load.preferred.as_ref()?;
+            self.state
+                .entries
+                .iter()
+                .find(|entry| &entry.path == preferred)
+                .cloned()
+        });
+        // The new view's selection is the user's choice only if it is the
+        // entry they chose: named outright, or the old view's chosen entry
+        // carried over. Anything else is just where the new view starts.
+        let carried_chosen = !self.selection_automatic
+            && kept.as_ref().map(|entry| &entry.path) == self.state.current_path().as_ref();
+        self.selection_automatic = kept.is_none() || !(load.preferred_chosen || carried_chosen);
+        let queued = self.state.queue_count();
+        self.state.delete_queue.clear();
+        if self.active_video.as_ref().is_some_and(|active| {
+            Some(active.handle.path()) != kept.as_ref().map(|entry| entry.path.as_path())
+        }) {
+            self.stop_active_video();
+        }
+        self.cancel_pending_decodes();
+        self.deferred_preview_prefetch.clear();
+        self.pending_live_navigation = None;
+        self.time_sort_refinement = None;
+        self.state.directory = load.directory;
+        self.state.selected_files = load.selected_files;
+        self.state.mode = load.mode;
+        self.empty_media_target = load.target;
+        let provisional = kept.as_ref().map(|entry| entry.path.clone());
+        self.state.entries = kept.into_iter().collect();
+        self.state.current_index = 0;
+        if let Some(browser) = load.browser {
+            self.state.browser = Some(browser);
+        }
+        self.right_pane_error = None;
+        self.begin_streaming(job, sort_mode, provisional, queued);
+    }
+
+    /// Track a scan streaming into the (already replaced) view.
+    fn begin_streaming(
+        &mut self,
+        job: ReadJob,
+        sort_mode: SortMode,
+        provisional: Option<PathBuf>,
+        cleared_queue: usize,
+    ) {
+        self.view_complete = false;
+        let root = match self.media_refresh_scope() {
+            MediaRefreshScope::Directory(options) => Some(options),
+            MediaRefreshScope::SelectedFiles { .. } => None,
+        };
+        if self.scanned_tree.root != root {
+            self.scanned_tree.root = root;
+            self.scanned_tree.directories.clear();
+            self.scanned_tree.version = self.scanned_tree.version.wrapping_add(1);
+        }
+        self.pending_read = Some(PendingRead {
+            job,
+            effect: ReadEffect::Streaming(ScanView {
+                sort_mode,
+                provisional,
+                progress: ScanProgress::default(),
+                cleared_queue,
+                directories: HashSet::new(),
+            }),
+        });
+        self.sync_browser_to_current_path();
+        self.scroll_to_current = true;
+        self.sync_work_suspension_state();
+    }
+
+    /// The scan checked the provisional entry; keep what is shown if the file
+    /// is unchanged.
+    fn refresh_provisional(&mut self, found: MediaEntry) {
+        let Some(scan) = self.scan_view_mut() else {
+            return;
+        };
+        if scan.provisional.as_ref() != Some(&found.path) {
+            return;
+        }
+        if let Some(entry) = self.state.entries.last_mut()
+            && entry.path == found.path
+            && !same_file(entry, &found)
+        {
+            *entry = found;
+        }
+    }
+
+    /// Add streamed entries without moving what is shown: entries go at the
+    /// end, except those found before the provisional entry, which go just
+    /// in front of it.
+    fn append_stream_entries(&mut self, batch: Vec<MediaEntry>) {
+        if batch.is_empty() {
+            return;
+        }
+        let entries = &mut self.state.entries;
+        let current_index = &mut self.state.current_index;
+        let Some(ReadEffect::Streaming(scan)) =
+            self.pending_read.as_mut().map(|read| &mut read.effect)
+        else {
+            return;
+        };
+        let mut batch = batch.into_iter();
+        if let Some(provisional) = scan.provisional.take() {
+            // A provisional entry that is no longer last was deleted while
+            // the scan ran; from then on the scan simply appends.
+            if let Some(mut shown) = entries.pop_if(|entry| entry.path == provisional) {
+                let position = entries.len();
+                let mut reached = false;
+                for entry in batch.by_ref() {
+                    if entry.path == provisional {
+                        if same_file(&shown, &entry) {
+                            // Keep what was read for it, but take its scan position.
+                            shown.discovered_order = entry.discovered_order;
+                        } else {
+                            shown = entry;
+                        }
+                        reached = true;
+                        break;
+                    }
+                    entries.push(entry);
+                }
+                let inserted = entries.len() - position;
+                entries.push(shown);
+                if *current_index >= position {
+                    *current_index += inserted;
+                }
+                if !reached {
+                    scan.provisional = Some(provisional);
+                }
+            }
+        }
+        entries.extend(batch);
+    }
+
+    fn add_stream_directories(&mut self, directories: Vec<PathBuf>) {
+        if directories.is_empty() {
+            return;
+        }
+        let tree = self.watches_scanned_tree();
+        let mut added = Vec::new();
+        for directory in directories {
+            if self.scanned_tree.directories.insert(directory.clone()) && tree {
+                added.push(WatchPath::new(directory.clone(), false));
+            }
+            if let Some(scan) = self.scan_view_mut() {
+                scan.directories.insert(directory);
+            }
+        }
+        if let Some(watcher) = &self.watcher
+            && !added.is_empty()
+        {
+            watcher.add_paths(added);
+        }
+    }
+
+    fn finish_stream(
+        &mut self,
+        generation: u64,
+        completion: Result<StreamCompletion, StreamFailure>,
+    ) {
+        let Some(PendingRead {
+            effect: ReadEffect::Streaming(scan),
+            ..
+        }) = self.pending_read.take()
+        else {
+            return;
+        };
+        self.read_inflight = false;
+        let completion = match completion {
+            Ok(completion) => completion,
+            Err(failure) => {
+                let error = match failure {
+                    StreamFailure::RequiredFileMissing => {
+                        "selected file is no longer available".to_owned()
+                    }
+                    StreamFailure::Failed(error) => error,
+                };
+                self.status = format!("scan failed: {error}");
+                self.sync_work_suspension_state();
+                return;
+            }
+        };
+        if let Some(provisional) = &scan.provisional
+            && self
+                .state
+                .entries
+                .last()
+                .is_some_and(|entry| &entry.path == provisional)
+        {
+            // The scan never found it, so it is not part of this view.
+            self.state.entries.pop();
+            self.state.clamp_current_index();
+            if self.active_video_for(provisional).is_some() {
+                self.stop_active_video();
+            }
+        }
+        self.view_complete = true;
+        if let Some(root) = self.scanned_tree.root.clone() {
+            self.set_scanned_tree(root, scan.directories.into_iter().collect(), false);
+        }
+        let present = self
+            .state
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_path())
+            .collect::<HashSet<_>>();
+        self.failed
+            .retain(|key, _| present.contains(key.path.as_path()));
+        self.status = if self.state.entries.is_empty() {
+            empty_media_status(&self.empty_media_target)
+        } else {
+            format!("scanned {} media files", self.state.entries.len())
+        };
+        if scan.cleared_queue > 0 {
+            self.status.push_str(&format!(
+                "; cleared {} queued deletion(s)",
+                scan.cleared_queue
+            ));
+        }
+        if self.state.sort_mode != scan.sort_mode {
+            // The sort changed while the scan ran: apply it now.
+            self.resort(self.state.sort_mode);
+        } else if let Some(order) = completion.reorder {
+            self.apply_scan_order(&order);
+            if sorter::is_time_sort(scan.sort_mode) {
+                self.time_sort_refinement = Some(generation);
+            }
+        }
+        if let Some(delta) = self.pending_live_navigation.take() {
+            self.move_by(delta);
+        }
+        self.sync_work_suspension_state();
+    }
+
+    /// Put streamed entries into a final order given as scan indices,
+    /// keeping the selected entry selected and in view.
+    fn apply_scan_order(&mut self, order: &[usize]) {
+        let current = self.state.current_path();
+        let entries = std::mem::take(&mut self.state.entries);
+        let slots_len = entries
+            .iter()
+            .map(|entry| entry.discovered_order)
+            .max()
+            .map_or(0, |max| max + 1);
+        let mut slots = (0..slots_len)
+            .map(|_| None)
+            .collect::<Vec<Option<MediaEntry>>>();
+        let mut unordered = Vec::new();
+        for entry in entries {
+            let slot = &mut slots[entry.discovered_order];
+            if slot.is_none() {
+                *slot = Some(entry);
+            } else {
+                unordered.push(entry);
+            }
+        }
+        let mut sorted = Vec::with_capacity(slots_len + unordered.len());
+        for &index in order {
+            if let Some(entry) = slots.get_mut(index).and_then(Option::take) {
+                sorted.push(entry);
+            }
+        }
+        sorted.extend(slots.into_iter().flatten());
+        sorted.extend(unordered);
+        self.state.entries = sorted;
+        self.reselect(current);
+    }
+
+    /// Select again after the entries were reordered, `path` being the
+    /// entry selected before. The entry the user chose stays selected; an
+    /// automatic selection moves to the new first entry, so a time sort
+    /// shows the newest (or oldest) rather than whatever a scan found
+    /// first. Either way the selection is brought into view.
+    fn reselect(&mut self, path: Option<PathBuf>) {
+        // The first entry is never one the delete queue grid would hide:
+        // nothing is queued while the selection is automatic, since
+        // queueing chooses it and a new view empties the queue.
+        let index = if self.selection_automatic {
+            Some(0)
+        } else {
+            path.as_ref().and_then(|path| {
+                self.state
+                    .entries
+                    .iter()
+                    .position(|entry| &entry.path == path)
+            })
+        };
+        if let Some(index) = index {
+            self.state.current_index = index;
+        }
+        self.state.clamp_current_index();
+        if self.state.current_path() != path {
+            // Another entry is selected: handle it like any selection change.
+            self.stop_active_video();
+            self.autoplay_current_video_if_armed();
+        }
+        self.sync_browser_to_current_path();
+        self.scroll_to_current = true;
+    }
+
+    /// Apply EXIF capture times read after a time sort was shown, and its
+    /// refined order if that differs. The order changes at most this once.
+    fn handle_time_sort_refinement(&mut self, refinement: TimeSortRefinement) {
+        if self.time_sort_refinement != Some(refinement.generation)
+            || self.state.sort_mode != refinement.sort_mode
+        {
+            return;
+        }
+        self.time_sort_refinement = None;
+        let updates = refinement
+            .updates
+            .iter()
+            .map(|update| (update.path.as_path(), update))
+            .collect::<HashMap<_, _>>();
+        for entry in &mut self.state.entries {
+            if let Some(update) = updates.get(entry.path.as_path())
+                && update.file_len == entry.file_len
+                && update.modified == entry.modified
+            {
+                entry.exif_date = update.exif_date;
+                entry.exif_orientation = entry.exif_orientation.or(update.exif_orientation);
+                entry.exif_attempted = true;
+            }
+        }
+        let Some(order) = refinement.order else {
+            return;
+        };
+        let current = self.state.current_path();
+        let rank = order
+            .iter()
+            .enumerate()
+            .map(|(rank, path)| (path.as_path(), rank))
+            .collect::<HashMap<_, _>>();
+        self.state.entries.sort_by_cached_key(|entry| {
+            rank.get(entry.path.as_path())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        self.reselect(current);
+        self.status = "sorted by EXIF capture time".to_owned();
+    }
+
+    /// Preview `path`, loading its folder unless it is already shown.
+    /// `chosen` says the user picked it, so it stays selected through
+    /// reorders of the view.
+    fn queue_file(
+        &mut self,
+        path: PathBuf,
+        force_reload: bool,
+        browser: Option<BrowserState>,
+        chosen: bool,
+    ) {
         let Some(directory) = path.parent().map(Path::to_path_buf) else {
             return;
         };
         if !force_reload
+            && self.view_complete
             && self.state.selected_files.is_none()
             && self.state.directory == directory
             && let Some(index) = self
@@ -929,6 +1606,9 @@ impl GuiApp {
             }
             self.state.mode = ViewMode::Preview;
             self.state.current_index = index;
+            if chosen {
+                self.selection_automatic = false;
+            }
             self.empty_media_target = path;
             self.right_pane_error = None;
             self.scroll_to_current = true;
@@ -939,6 +1619,7 @@ impl GuiApp {
             directory,
             selected_files: None,
             preferred: Some(path.clone()),
+            preferred_chosen: chosen,
             required_file: Some(path.clone()),
             mode: ViewMode::Preview,
             target: path,
@@ -953,8 +1634,9 @@ impl GuiApp {
         }
     }
 
-    /// Ask the worker pool to decode `key` unless it is already available.
-    fn request(&mut self, key: TexKey) {
+    /// Ask the worker pool to decode `key`, the entry at `index`, unless it
+    /// is already available.
+    fn request(&mut self, key: TexKey, index: usize) {
         let cached = match key.variant {
             Variant::Thumb => self.thumbs.contains(&key),
             _ => self.previews.contains(&key),
@@ -962,7 +1644,10 @@ impl GuiApp {
         if cached || self.inflight.contains(&key) || self.failed.contains_key(&key) {
             return;
         }
-        match self.decoder.request(key.clone(), self.max_texture_side) {
+        match self
+            .decoder
+            .request(key.clone(), index, self.max_texture_side)
+        {
             Ok(()) => {
                 self.inflight.insert(key);
             }
@@ -974,24 +1659,21 @@ impl GuiApp {
         }
     }
 
-    fn invalidate_decodes(&mut self) {
-        self.decode_generation = self.decode_generation.wrapping_add(1);
-        self.decoder.cancel_pending();
-        self.previews.clear();
-        self.thumbs.clear();
-        self.inflight.clear();
-        self.failed.clear();
-        self.deferred_preview_prefetch.clear();
-    }
-
     fn cancel_pending_decodes(&mut self) {
         self.decoder.cancel_pending();
         self.inflight.clear();
         self.decode_retry_pending = false;
     }
 
-    /// Move the selection by `delta` entries, clamped to the list bounds.
+    /// The user chose the current selection, so reorders keep it.
+    fn choose_selection(&mut self) {
+        self.selection_automatic = false;
+    }
+
+    /// Move the selection by `delta` entries, clamped to the list bounds, at
+    /// the user's request.
     fn move_by(&mut self, delta: isize) {
+        self.choose_selection();
         let len = self.state.entries.len();
         if len == 0 {
             return;
@@ -1007,7 +1689,9 @@ impl GuiApp {
         if self.state.mode == ViewMode::Preview
             && target == current
             && delta != 0
-            && (self.media_refresh_inflight || self.deferred_live_refresh_pending)
+            && (self.media_refresh_inflight
+                || self.deferred_live_refresh_pending
+                || self.stream_active())
         {
             self.pending_live_navigation = Some(delta);
             return;
@@ -1016,6 +1700,7 @@ impl GuiApp {
     }
 
     fn toggle_queue_current_and_select_next_media(&mut self) {
+        self.choose_selection();
         let previous = self.state.current_index;
         let in_delete_queue = self.state.mode == ViewMode::DeleteQueueGrid;
         self.state.toggle_queue_current();
@@ -1078,7 +1763,11 @@ impl GuiApp {
                 ReadEffect::Load(load) => load.browser.is_some(),
                 _ => false,
             });
-        self.cancel_read();
+        let closing = self.state.browser.is_some() || opening;
+        // Closing the browser keeps the right pane's view, scan included.
+        if !(closing && self.stream_active()) {
+            self.cancel_read();
+        }
         self.pending_browser_apply = false;
         self.browser_apply_deadline = None;
         if self.state.browser.take().is_some() || opening {
@@ -1273,8 +1962,9 @@ impl GuiApp {
         self.queue_directory(directory, None);
     }
 
+    /// The user picked this file in the browser.
     fn load_right_pane_file(&mut self, path: PathBuf, force_reload: bool) {
-        self.queue_file(path, force_reload, None);
+        self.queue_file(path, force_reload, None, true);
     }
 
     fn sync_browser_to_current_path(&mut self) {
@@ -1338,46 +2028,52 @@ impl GuiApp {
                     if let Some(path) = selected_path {
                         self.deferred_preview_prefetch.remove(&path);
                     }
-                    self.request(key);
+                    self.request(key, index);
                 }
             }
             ViewMode::Grid | ViewMode::DeleteQueueGrid => {
                 // Only decode thumbnails for the rows on (or near) screen. This
                 // keeps the working set far below the texture cache so visible
                 // thumbnails are never evicted — no thrash, no flicker.
-                let indices = self.grid_indices();
+                let slots = self.grid_slots();
                 let cols = self.grid_cols.max(1);
-                let total_rows = indices.len().div_ceil(cols);
+                let total_rows = slots.len().div_ceil(cols);
                 let start = self
                     .last_visible_rows
                     .start
                     .saturating_sub(GRID_PREFETCH_ROWS);
                 let end = (self.last_visible_rows.end + GRID_PREFETCH_ROWS).min(total_rows);
-                for slot in (start * cols)..(end * cols).min(indices.len()) {
-                    if let Some(&index) = indices.get(slot)
+                for slot in (start * cols)..(end * cols).min(slots.len()) {
+                    if let Some(index) = slots.get(slot)
                         && let Some(entry) = self.state.entries.get(index)
                     {
-                        self.request(TexKey::for_entry(
-                            entry,
-                            Variant::Thumb,
-                            self.decode_generation,
-                        ));
+                        let key = TexKey::for_entry(entry, Variant::Thumb, self.decode_generation);
+                        self.request(key, index);
                     }
                 }
             }
         }
     }
 
-    fn grid_indices(&self) -> Vec<usize> {
+    /// Which entry each grid cell shows. The library grid shows every entry
+    /// in order, so it needs no per-frame list of indices.
+    fn grid_slots(&self) -> GridSlots {
         match self.state.mode {
-            ViewMode::DeleteQueueGrid => self.state.queued_indices(),
-            _ => (0..self.state.entries.len()).collect(),
+            ViewMode::DeleteQueueGrid => GridSlots::Queued(self.state.queued_indices()),
+            _ => GridSlots::All(self.state.entries.len()),
         }
     }
 
     fn drain_results(&mut self, ctx: &egui::Context) {
-        let mut uploads = 0;
+        let start = Instant::now();
+        let mut uploaded_bytes = 0usize;
         for _ in 0..self.decoder.result_rx.len() {
+            if uploaded_bytes > 0
+                && (uploaded_bytes >= UPLOAD_BYTES_PER_FRAME
+                    || start.elapsed() >= UPLOAD_TIME_PER_FRAME)
+            {
+                break;
+            }
             let Ok(result) = self.decoder.result_rx.try_recv() else {
                 break;
             };
@@ -1387,19 +2083,23 @@ impl GuiApp {
                 continue;
             }
             self.inflight.remove(&result.key);
+            let shows = |entry: &MediaEntry| {
+                entry.path == result.key.path
+                    && entry.file_len == result.key.file_len
+                    && entry.modified == result.key.modified
+                    && entry.media_kind == result.key.media_kind
+            };
             if self.preview_work_is_suspended()
-                || !self.state.entries.iter().any(|entry| {
-                    entry.path == result.key.path
-                        && entry.file_len == result.key.file_len
-                        && entry.modified == result.key.modified
-                        && entry.media_kind == result.key.media_kind
-                })
+                || !(self.state.entries.get(result.index).is_some_and(shows)
+                    || self.state.entries.iter().any(shows))
             {
                 continue;
             }
             match result.image {
                 Ok(color) => {
-                    uploads += 1;
+                    uploaded_bytes = uploaded_bytes
+                        .saturating_add(color.pixels.len().saturating_mul(4))
+                        .max(1);
                     let handle = ctx.load_texture(
                         result.key.path.to_string_lossy(),
                         color,
@@ -1417,9 +2117,6 @@ impl GuiApp {
                 Err(error) => {
                     self.failed.insert(result.key, error);
                 }
-            }
-            if uploads == DECODE_UPLOADS_PER_FRAME {
-                break;
             }
         }
         if !self.preview_work_is_suspended() && !self.decoder.result_rx.is_empty() {
@@ -1554,8 +2251,12 @@ impl GuiApp {
         self.live_refresh_repaint_enabled
             .store(!live_refresh_suspended, Ordering::Release);
         if live_refresh_suspended && !was_live_refresh_suspended {
-            self.read_inflight = false;
-            self.read_generation = self.read_generation.wrapping_add(1);
+            // A view scan pauses on its worker and resumes on focus; other
+            // reads are dropped and issued again then.
+            if !self.media_stream_pending() {
+                self.read_inflight = false;
+                self.read_generation = self.read_generation.wrapping_add(1);
+            }
             if self.media_refresh_inflight || self.browser_refresh_inflight {
                 self.deferred_live_refresh_pending = true;
             }
@@ -1564,7 +2265,7 @@ impl GuiApp {
             // The metadata worker drops reads while suspended; request again later.
             self.metadata_inflight = None;
             if let Some(refresh) = &self.refresh {
-                refresh.cancel_all();
+                refresh.cancel_live();
             }
         }
     }
@@ -1794,6 +2495,8 @@ impl GuiApp {
             return;
         }
         let path = entry.path.clone();
+        // Playing it is a choice of it: a reorder must not stop it.
+        self.choose_selection();
 
         if let Some(active) = self.active_video.as_mut()
             && active.handle.path() == path
@@ -1933,7 +2636,22 @@ impl GuiApp {
         self.scroll_to_current = true;
     }
 
+    /// Switch recursion. Without an explicit sort choice the sort follows:
+    /// name (path order) when recursive, discovery order when flat.
+    fn set_recursive(&mut self, recursive: bool) {
+        self.state.recursive = recursive;
+        self.state.sort_mode =
+            default_sort_mode(self.state.sort_mode, self.sort_explicit, recursive);
+    }
+
     fn resort(&mut self, new_mode: SortMode) {
+        self.sort_explicit = true;
+        if self.stream_active() {
+            // Sorting now would interrupt the scan; it sorts when it completes.
+            self.state.sort_mode = new_mode;
+            self.status = format!("sort: {new_mode:?} when the scan completes");
+            return;
+        }
         self.stop_active_video();
         self.begin_read(
             ReadJob::SortMedia {
@@ -1950,9 +2668,18 @@ impl GuiApp {
         if let Some(read) = &self.pending_read {
             match &read.effect {
                 ReadEffect::Browse {
-                    browser, preferred, ..
+                    browser,
+                    preferred,
+                    preferred_chosen,
+                    ..
                 } => {
-                    self.queue_browser(browser.listed_directory.clone(), preferred.clone(), true);
+                    self.queue_browser_with_fallback(
+                        browser.listed_directory.clone(),
+                        preferred.clone(),
+                        *preferred_chosen,
+                        true,
+                        None,
+                    );
                     return;
                 }
                 ReadEffect::Load(load) => {
@@ -1979,6 +2706,8 @@ impl GuiApp {
             directory: self.state.directory.clone(),
             selected_files: self.state.selected_files.clone(),
             preferred: self.state.current_path(),
+            // The selection is carried over, chosen only if it was.
+            preferred_chosen: false,
             required_file: None,
             mode: self.state.mode,
             target: self.empty_media_target.clone(),
@@ -2022,6 +2751,7 @@ impl GuiApp {
         }) {
             Ok(watcher) => {
                 let polling = watcher.is_polling();
+                self.last_watch_status.polling = polling;
                 self.watcher = Some(watcher);
                 self.sync_watcher_paths();
                 if polling && self.status.is_empty() {
@@ -2037,47 +2767,121 @@ impl GuiApp {
         }
     }
 
-    fn desired_watch_paths(&self) -> HashSet<WatchPath> {
-        let mut paths = HashSet::new();
+    /// The small part of the watch set: the view's root (or the selected
+    /// files' folders) and the browser's folder.
+    fn desired_watch_base(&self) -> Vec<WatchPath> {
+        let mut paths = Vec::new();
         if let Some(selected_files) = &self.state.selected_files {
             for file in selected_files {
                 if let Some(parent) = file.parent() {
-                    paths.insert(WatchPath::new(parent.to_path_buf(), false));
+                    paths.push(WatchPath::new(parent.to_path_buf(), false));
                 }
             }
         } else {
-            paths.insert(WatchPath::new(
+            paths.push(WatchPath::new(
                 self.state.directory.clone(),
-                self.state.recursive,
+                self.state.recursive && !PER_FOLDER_WATCHES,
             ));
         }
         if let Some(browser) = &self.state.browser {
-            paths.insert(WatchPath::new(browser.listed_directory.clone(), false));
+            paths.push(WatchPath::new(browser.listed_directory.clone(), false));
         }
+        paths.sort_by(|a, b| a.path.cmp(&b.path).then(a.recursive.cmp(&b.recursive)));
+        paths.dedup();
         paths
     }
 
+    /// Whether the scanned folders are the current view's recursive tree, so
+    /// each of them is watched individually.
+    fn watches_scanned_tree(&self) -> bool {
+        PER_FOLDER_WATCHES
+            && self.state.selected_files.is_none()
+            && self.state.recursive
+            && self
+                .scanned_tree
+                .root
+                .as_ref()
+                .is_some_and(|root| root.root == self.state.directory && root.recursive)
+    }
+
+    /// Hand the watcher a new watch set when the wanted one changed. Cheap
+    /// when nothing changed, so it runs every frame; registration itself
+    /// happens on the watcher's own thread.
     fn sync_watcher_paths(&mut self) {
-        let paths = self.desired_watch_paths();
-        let Some(watcher) = self.watcher.as_mut() else {
+        if self.watcher.is_none() {
+            return;
+        }
+        let tree = self.watches_scanned_tree();
+        let signature = WatchSignature {
+            base: self.desired_watch_base(),
+            tree_version: tree.then_some(self.scanned_tree.version),
+        };
+        if self.watch_signature.as_ref() != Some(&signature) {
+            let mut paths = signature.base.clone();
+            if tree {
+                paths.extend(
+                    self.scanned_tree
+                        .directories
+                        .iter()
+                        .map(|directory| WatchPath::new(directory.clone(), false)),
+                );
+            }
+            let rescan_new = std::mem::take(&mut self.watch_rescan_new);
+            if let Some(watcher) = &self.watcher {
+                watcher.replace_paths(paths, rescan_new);
+            }
+            self.watch_signature = Some(signature);
+        }
+        self.apply_watch_status();
+    }
+
+    /// Report registration outcomes in the status bar once per change.
+    fn apply_watch_status(&mut self) {
+        let Some(status) = self.watcher.as_ref().and_then(MediaWatcher::take_status) else {
             return;
         };
-        let was_polling = watcher.is_polling();
-        let result = watcher.replace_paths(paths);
-        let switched_to_polling = !was_polling && watcher.is_polling();
-        if let Err(error) = result {
-            let message = format!("live watch update failed: {error:#}");
-            if self.watcher_error.as_deref() != Some(&message) {
-                tracing::warn!(%message);
-                self.status = message.clone();
-                self.watcher_error = Some(message);
-            }
-        } else {
-            self.watcher_error = None;
-            if switched_to_polling {
-                self.status = "live watching via polling fallback".to_owned();
-            }
+        if status.polling && !self.last_watch_status.polling {
+            self.status = "live watching via polling fallback".to_owned();
         }
+        match &status.error {
+            Some(error) => {
+                let message = format!("live watch update failed: {error}");
+                if self.watcher_error.as_deref() != Some(&message) {
+                    tracing::warn!(%message);
+                    self.status = message.clone();
+                    self.watcher_error = Some(message);
+                }
+            }
+            None => self.watcher_error = None,
+        }
+        if status.rescan_needed {
+            self.request_live_media_refresh();
+        }
+        self.last_watch_status = status;
+    }
+
+    /// Record the folders a scan of the current view listed. A live refresh
+    /// sets `rescan_new_folders`: folders it found that were not watched yet
+    /// may have gained files before their watch existed.
+    fn set_scanned_tree(
+        &mut self,
+        root: ScanOptions,
+        directories: Vec<PathBuf>,
+        rescan_new_folders: bool,
+    ) {
+        let directories = directories.into_iter().collect::<HashSet<_>>();
+        let same_root = self.scanned_tree.root.as_ref() == Some(&root);
+        if same_root && self.scanned_tree.directories == directories {
+            return;
+        }
+        if rescan_new_folders && same_root && !directories.is_subset(&self.scanned_tree.directories)
+        {
+            // New folders may have gained files before their watch existed.
+            self.watch_rescan_new = true;
+        }
+        self.scanned_tree.root = Some(root);
+        self.scanned_tree.directories = directories;
+        self.scanned_tree.version = self.scanned_tree.version.wrapping_add(1);
     }
 
     fn drain_watcher(&mut self) {
@@ -2090,7 +2894,7 @@ impl GuiApp {
             return;
         }
 
-        let mut paths = HashSet::new();
+        let mut paths = Vec::new();
         let mut watcher_failed = false;
         for message in messages {
             match message {
@@ -2106,21 +2910,23 @@ impl GuiApp {
 
         // A pending view may target a different directory from the one still displayed.
         // Preserve the notification and reconcile the committed view after the read.
-        if self.pending_read.is_some() || self.media_actions_blocked() {
+        // A streaming view is already the new view, so only relevant changes
+        // need a refresh once it completes.
+        if (self.pending_read.is_some() && !self.stream_active()) || self.media_actions_blocked() {
             self.deferred_live_refresh_pending |= watcher_failed || !paths.is_empty();
             self.sync_watcher_paths();
             return;
         }
 
         let refresh_library = watcher_failed
-            || paths
-                .iter()
-                .any(|path| path_affects_media_state(path, &self.state));
+            || paths.iter().any(|changed| {
+                path_affects_media_state(changed, &self.state, &self.scanned_tree.directories)
+            });
         let refresh_browser = watcher_failed
             || self.state.browser.as_ref().is_some_and(|browser| {
-                paths
-                    .iter()
-                    .any(|path| path_affects_flat_directory(path, &browser.listed_directory))
+                paths.iter().any(|changed| {
+                    path_affects_flat_directory(&changed.path, &browser.listed_directory)
+                })
             });
 
         if (refresh_library || refresh_browser) && self.live_refresh_is_suspended() {
@@ -2235,6 +3041,8 @@ impl GuiApp {
             RefreshResult::Read { generation, result } => {
                 self.handle_read_result(generation, result)
             }
+            RefreshResult::Stream(update) => self.handle_stream_update(update),
+            RefreshResult::Refined(refinement) => self.handle_time_sort_refinement(refinement),
             RefreshResult::Media {
                 generation,
                 scope,
@@ -2257,7 +3065,16 @@ impl GuiApp {
                     return;
                 }
                 match result {
-                    Ok(entries) => self.apply_live_media_entries(entries),
+                    Ok(mut output) => {
+                        if let MediaRefreshScope::Directory(options) = scope {
+                            self.set_scanned_tree(
+                                options,
+                                std::mem::take(&mut output.directories),
+                                true,
+                            );
+                        }
+                        self.apply_live_media_entries(output)
+                    }
                     Err(error) => {
                         self.pending_live_navigation = None;
                         self.status = format!("live refresh failed: {error}");
@@ -2297,14 +3114,20 @@ impl GuiApp {
             self.pending_live_navigation = None;
             return;
         }
+        // The refresh sorted with EXIF itself; an older refinement is stale.
+        self.time_sort_refinement = None;
+        if let Some(refresh) = &self.refresh {
+            refresh.cancel_refinement();
+        }
 
         let present_paths = reconciliation
             .entries
             .iter()
-            .map(|entry| entry.path.clone())
+            .map(|entry| entry.path.as_path())
             .collect::<HashSet<_>>();
         self.deferred_preview_prefetch
-            .retain(|path| present_paths.contains(path));
+            .retain(|path| present_paths.contains(path.as_path()));
+        drop(present_paths);
         self.deferred_preview_prefetch.extend(
             reconciliation
                 .entries
@@ -2365,7 +3188,11 @@ impl GuiApp {
         if self.media_actions_blocked() {
             return;
         }
-        self.cancel_read();
+        // A streaming scan only ever adds what it lists after the delete, so
+        // it may continue; any other read could restore deleted entries.
+        if !self.stream_active() {
+            self.cancel_read();
+        }
         self.stop_active_video();
         self.state.confirm_delete = false;
         let report = delete::delete_queued(&mut self.state, self.dry_run);
@@ -2467,6 +3294,7 @@ impl GuiApp {
                     self.state.show_help_overlay = false;
                     self.state.show_info_overlay = false;
                 } else if in_grid && !self.browser_is_focused() {
+                    self.choose_selection();
                     self.state.mode = ViewMode::Preview;
                 } else {
                     close = true;
@@ -2510,6 +3338,7 @@ impl GuiApp {
                     }
                     UKeyAction::Unqueue => {
                         if right_pane_active {
+                            self.choose_selection();
                             self.state.unqueue_current();
                             self.status = format!("queued: {}", self.state.queue_count());
                         }
@@ -2554,7 +3383,7 @@ impl GuiApp {
                     self.pending_rescan = true;
                 } else {
                     // r: toggle recursive scanning, then rescan.
-                    self.state.recursive = !self.state.recursive;
+                    self.set_recursive(!self.state.recursive);
                     self.pending_rescan = true;
                 }
             }
@@ -2654,11 +3483,13 @@ impl GuiApp {
                     }
                 }
                 if i.key_pressed(Key::Home) {
+                    self.choose_selection();
                     let previous = self.state.current_index;
                     self.state.first();
                     self.finish_selection_change(previous);
                 }
                 if i.key_pressed(Key::End) {
+                    self.choose_selection();
                     let previous = self.state.current_index;
                     self.state.last();
                     self.finish_selection_change(previous);
@@ -2677,11 +3508,15 @@ impl GuiApp {
                 if i.key_pressed(Key::G) {
                     self.state.mode = match self.state.mode {
                         ViewMode::Preview => ViewMode::Grid,
-                        ViewMode::Grid | ViewMode::DeleteQueueGrid => ViewMode::Preview,
+                        ViewMode::Grid | ViewMode::DeleteQueueGrid => {
+                            self.choose_selection();
+                            ViewMode::Preview
+                        }
                     };
                     self.scroll_to_current = true;
                 }
                 if in_grid && i.key_pressed(Key::Enter) {
+                    self.choose_selection();
                     self.state.mode = ViewMode::Preview;
                 }
                 if i.key_pressed(Key::Z) {
@@ -2866,7 +3701,7 @@ impl GuiApp {
         self.sync_preview_pan();
         let variant = self.preview_variant();
         let Some(entry) = self.state.current_entry() else {
-            draw_empty_media_message(ui, &self.empty_media_target);
+            self.draw_empty_media(ui);
             return;
         };
         let key = TexKey::for_entry(entry, variant, self.decode_generation);
@@ -2929,6 +3764,37 @@ impl GuiApp {
                 ui.label(format!("Loading {name}…"));
             });
         }
+    }
+
+    /// An empty view says so, unless media is still being looked for.
+    fn draw_empty_media(&self, ui: &mut egui::Ui) {
+        if self.media_stream_pending() {
+            ui.centered_and_justified(|ui| {
+                ui.label(format!("Scanning {}…", self.empty_media_target.display()));
+            });
+        } else {
+            draw_empty_media_message(ui, &self.empty_media_target);
+        }
+    }
+
+    /// The status bar text for a pending read, with a scan's progress.
+    fn read_status(&self) -> Option<String> {
+        let read = self.pending_read.as_ref()?;
+        let ReadEffect::Streaming(scan) = &read.effect else {
+            return Some("loading…".to_owned());
+        };
+        let sorting = if self.state.sort_mode != scan.sort_mode
+            || !sorter::scan_order_is_final(scan.sort_mode)
+            || self.state.is_selected_file_scope()
+        {
+            "; sorting when the scan completes"
+        } else {
+            ""
+        };
+        Some(format!(
+            "scanning… {} media files in {} folders{sorting}",
+            scan.progress.files, scan.progress.directories
+        ))
     }
 
     fn draw_video_progress_overlay(
@@ -3023,14 +3889,14 @@ impl GuiApp {
     }
 
     fn draw_grid(&mut self, ui: &mut egui::Ui) {
-        let indices = self.grid_indices();
+        let indices = self.grid_slots();
         if indices.is_empty() {
             if self.state.mode == ViewMode::DeleteQueueGrid {
                 ui.centered_and_justified(|ui| {
                     ui.label("Delete queue is empty.");
                 });
             } else {
-                draw_empty_media_message(ui, &self.empty_media_target);
+                self.draw_empty_media(ui);
             }
             return;
         }
@@ -3049,7 +3915,7 @@ impl GuiApp {
         // On navigation, scroll only when the current cell is off-screen, so
         // in-view moves don't jump the viewport around.
         if self.scroll_to_current
-            && let Some(slot) = indices.iter().position(|&i| i == self.state.current_index)
+            && let Some(slot) = indices.slot_of(self.state.current_index)
         {
             let current_row = slot / cols;
             if !self.last_visible_rows.contains(&current_row) {
@@ -3067,7 +3933,7 @@ impl GuiApp {
                 ui.horizontal(|ui| {
                     for col in 0..cols {
                         let slot = row * cols + col;
-                        if let Some(&index) = indices.get(slot) {
+                        if let Some(index) = indices.get(slot) {
                             self.draw_cell(ui, index);
                         }
                     }
@@ -3135,9 +4001,11 @@ impl GuiApp {
         }
 
         if response.clicked() {
+            self.choose_selection();
             self.set_current_index(index);
         }
         if response.double_clicked() {
+            self.choose_selection();
             self.set_current_index(index);
             self.state.mode = ViewMode::Preview;
         }
@@ -3239,20 +4107,35 @@ impl GuiApp {
     /// The whole per-frame flow, separated from `eframe::App` so tests can
     /// drive full frames through `egui::Context::run`.
     fn update_impl(&mut self, ctx: &egui::Context) {
+        let mut profile = FrameProfiler::new();
+        self.update_frame(ctx, &mut profile);
+        if let Some(report) = profile.finish(self.state.entries.len()) {
+            tracing::warn!("{report}");
+        }
+    }
+
+    fn update_frame(&mut self, ctx: &egui::Context, profile: &mut FrameProfiler) {
         let (focused, max_texture_side) =
             ctx.input(|input| (input.focused, input.max_texture_side));
         self.max_texture_side = u32::try_from(max_texture_side).unwrap_or(u32::MAX);
         self.handle_focus_change(focused);
         self.start_pending_initial_video_autoplay(focused);
+        profile.mark("focus");
         self.resume_read();
         self.flush_deferred_live_refresh();
+        profile.mark("resume-work");
         self.sync_watcher_paths();
+        profile.mark("watch-sync");
         self.drain_watcher();
+        profile.mark("watch-events");
         self.drain_refresh_results();
+        profile.mark("scan-results");
         self.handle_input(ctx);
+        profile.mark("input");
         self.sync_work_suspension_state();
         self.flush_deferred_live_refresh();
         self.sync_watcher_paths();
+        profile.mark("post-input");
 
         // Apply a browser selection only once it has rested briefly, so
         // holding j/k doesn't scan every directory the selection crosses.
@@ -3271,11 +4154,16 @@ impl GuiApp {
             }
         }
 
+        profile.mark("browser-apply");
         self.drain_metadata_results();
         self.ensure_info_metadata();
+        profile.mark("metadata");
         self.drain_results(ctx);
+        profile.mark("texture-uploads");
         self.drain_video_events(ctx);
+        profile.mark("video-events");
         self.ensure_requested();
+        profile.mark("decode-requests");
 
         let right_mode = match self.state.mode {
             ViewMode::Preview => "preview",
@@ -3316,11 +4204,7 @@ impl GuiApp {
             if self.video_muted { "muted" } else { "on" },
             if self.repeat_video { "on" } else { "off" },
             if self.auto_next { "on" } else { "off" },
-            if self.pending_read.is_some() {
-                "loading…"
-            } else {
-                &self.status
-            },
+            self.read_status().as_deref().unwrap_or(&self.status),
         );
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
@@ -3330,6 +4214,7 @@ impl GuiApp {
                 ui.label(status);
             });
         });
+        profile.mark("status-bar");
         let mut browser_panel_rect = None;
         if self.state.browser.is_some() {
             let response = egui::SidePanel::left("file-browser")
@@ -3338,6 +4223,7 @@ impl GuiApp {
                 .width_range(220.0..=520.0)
                 .show(ctx, |ui| self.draw_browser_pane(ui));
             browser_panel_rect = Some(response.response.rect);
+            profile.mark("browser-pane");
         }
         let central_rect = egui::CentralPanel::default()
             .show(ctx, |ui| {
@@ -3354,6 +4240,7 @@ impl GuiApp {
             })
             .response
             .rect;
+        profile.mark("media-pane");
         // Clicking a pane also claims keyboard focus for it.
         if self.state.browser.is_some() {
             let press_origin = ctx.input(|input| {
@@ -3374,6 +4261,7 @@ impl GuiApp {
             }
         }
         self.draw_overlays(ctx);
+        profile.mark("overlays");
 
         self.scroll_to_current = false;
         let now = ctx.input(|input| input.time);
@@ -3524,31 +4412,6 @@ fn initial_view_mode(initial_file: Option<&Path>) -> ViewMode {
     } else {
         ViewMode::Grid
     }
-}
-
-fn browser_state_for_launch(
-    launch: &LaunchTarget,
-    include_hidden: bool,
-    extensions: &[String],
-) -> Result<Option<BrowserState>> {
-    let LaunchTarget::Directory {
-        directory,
-        initial_file,
-    } = launch
-    else {
-        return Ok(None);
-    };
-
-    let target = initial_file.as_ref().unwrap_or(directory);
-    let listed_directory = listed_directory_for_target(target);
-    BrowserState::for_directory(
-        listed_directory,
-        Some(target.clone()),
-        HashMap::new(),
-        include_hidden,
-        extensions,
-    )
-    .map(Some)
 }
 
 fn centered_text_galley(
@@ -3915,7 +4778,9 @@ fn focus_playback_effect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::scan_directory;
     use crate::state::{ImageKind, MediaEntry, SortMode, VideoKind};
+    use clap::Parser;
     use std::{ffi::OsString, fs};
     use tempfile::tempdir;
 
@@ -4185,6 +5050,24 @@ mod tests {
     }
 
     #[test]
+    fn slow_frames_are_reported_with_their_slowest_phases_first() {
+        let phases = [
+            ("input", Duration::from_micros(300)),
+            ("watch-sync", Duration::from_millis(88)),
+            ("media-pane", Duration::from_millis(14)),
+        ];
+        assert_eq!(
+            slow_frame_report(Duration::from_millis(99), &phases, 10),
+            None
+        );
+        let report = slow_frame_report(Duration::from_millis(103), &phases, 50_000).unwrap();
+        assert_eq!(
+            report,
+            "slow UI frame: 103.0ms with 50000 media entries; watch-sync=88.0ms media-pane=14.0ms"
+        );
+    }
+
+    #[test]
     fn background_repaint_requests_respect_the_pause_gate() {
         let enabled = AtomicBool::new(false);
         let calls = std::cell::Cell::new(0);
@@ -4391,13 +5274,33 @@ mod tests {
             generation: 0,
         };
 
-        decoder.request(key, 100).unwrap();
+        decoder.request(key, 0, 100).unwrap();
         let result = decoder
             .result_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
 
         assert_eq!(result.image.unwrap().size, [100, 67]);
+    }
+
+    #[test]
+    fn decode_workers_use_all_cores_but_one_within_bounds() {
+        let count = |cores| decode_worker_count(NonZeroUsize::new(cores));
+        assert_eq!(count(1), 2);
+        assert_eq!(count(4), 3);
+        assert_eq!(count(8), 7);
+        assert_eq!(count(64), 12);
+        assert_eq!(decode_worker_count(None), 2);
+    }
+
+    #[test]
+    fn video_thumbnails_reserve_their_frames_not_the_whole_budget() {
+        // 1080p 8-bit 4:2:0 source scaled to a 320-pixel thumbnail.
+        let native = 1920 * 1080 * 3 / 2;
+        let bytes = video::first_frame_decode_bytes(native, 320, 180);
+        assert_eq!(bytes, native * 8 + 320 * 180 * 4 * 4);
+        assert!(bytes < 32 * 1024 * 1024);
+        assert!(bytes < crate::decode::decode_memory_limit() / 8);
     }
 
     #[test]
@@ -4525,17 +5428,121 @@ mod tests {
         assert_eq!(initial_view_mode_for_launch(&launch), ViewMode::Grid);
     }
 
+    fn launch(args: &[&std::ffi::OsStr]) -> Result<GuiApp> {
+        let mut argv = vec![std::ffi::OsStr::new("cullr")];
+        argv.extend_from_slice(args);
+        prepare_launch(&Cli::parse_from(argv))
+    }
+
+    fn entry_names(app: &GuiApp) -> Vec<String> {
+        app.state
+            .entries
+            .iter()
+            .map(|entry| entry.display_name.clone())
+            .collect()
+    }
+
     #[test]
-    fn browser_launch_for_folder_lists_parent_and_selects_folder() {
+    fn folder_launch_opens_before_scanning_and_loads_in_the_background() {
+        let temp = tempdir().unwrap();
+        touch(&temp.path().join("a.jpg"));
+        touch(&temp.path().join("b.jpg"));
+
+        let mut app = launch(&[temp.path().as_os_str()]).unwrap();
+        assert!(
+            app.state.entries.is_empty(),
+            "nothing is scanned before the window"
+        );
+        assert!(app.pending_read.is_none());
+        assert_eq!(app.state.mode, ViewMode::Grid);
+
+        app.start_launch_load();
+        assert!(app.pending_read.is_some());
+        finish_reads(&mut app);
+
+        assert_eq!(entry_names(&app), ["a.jpg", "b.jpg"]);
+        assert_eq!(app.state.mode, ViewMode::Grid);
+    }
+
+    #[test]
+    fn file_launch_shows_the_file_at_once_and_stays_on_it_after_loading() {
+        let temp = tempdir().unwrap();
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            touch(&temp.path().join(name));
+        }
+        let target = temp.path().join("b.jpg");
+
+        let mut app = launch(&[target.as_os_str()]).unwrap();
+        assert_eq!(entry_names(&app), ["b.jpg"]);
+        assert_eq!(app.state.mode, ViewMode::Preview);
+
+        app.start_launch_load();
+        finish_reads(&mut app);
+
+        assert_eq!(entry_names(&app), ["a.jpg", "b.jpg", "c.jpg"]);
+        assert_eq!(
+            app.state.current_path(),
+            Some(target.canonicalize().unwrap())
+        );
+        assert_eq!(app.state.mode, ViewMode::Preview);
+    }
+
+    #[test]
+    fn direct_video_launch_arms_autoplay_for_that_video() {
+        let temp = tempdir().unwrap();
+        let video = temp.path().join("clip.mp4");
+        touch(&video);
+        let image = temp.path().join("image.jpg");
+        touch(&image);
+
+        let app = launch(&[video.as_os_str()]).unwrap();
+        assert_eq!(
+            app.pending_initial_video_autoplay,
+            Some(video.canonicalize().unwrap())
+        );
+        let app = launch(&[image.as_os_str()]).unwrap();
+        assert_eq!(app.pending_initial_video_autoplay, None);
+    }
+
+    #[test]
+    fn recursive_launch_sorts_by_name_unless_a_sort_is_given() {
+        let temp = tempdir().unwrap();
+        let recursive = std::ffi::OsStr::new("--recursive");
+        let path = temp.path().as_os_str();
+
+        assert_eq!(
+            launch(&[path]).unwrap().state.sort_mode,
+            SortMode::Discovered
+        );
+        let app = launch(&[recursive, path]).unwrap();
+        assert_eq!(app.state.sort_mode, SortMode::NameAsc);
+        assert!(!app.sort_explicit);
+        let sort = [
+            std::ffi::OsStr::new("--sort"),
+            std::ffi::OsStr::new("newest"),
+        ];
+        let app = launch(&[recursive, sort[0], sort[1], path]).unwrap();
+        assert_eq!(app.state.sort_mode, SortMode::Newest);
+        assert!(app.sort_explicit);
+    }
+
+    #[test]
+    fn browser_launch_for_folder_lists_parent_selects_folder_and_shows_its_media() {
         let temp = tempdir().unwrap();
         let folder = temp.path().join("folder");
         fs::create_dir(&folder).unwrap();
-        let launch = resolve_launch(std::slice::from_ref(&folder), None).unwrap();
+        touch(&folder.join("image.jpg"));
+        let view = [
+            std::ffi::OsStr::new("--view"),
+            std::ffi::OsStr::new("browser"),
+        ];
 
-        let browser = browser_state_for_launch(&launch, false, &["jpg".to_owned()])
-            .unwrap()
-            .unwrap();
+        let mut app = launch(&[view[0], view[1], folder.as_os_str()]).unwrap();
+        assert!(app.state.browser.is_none());
+        app.start_launch_load();
+        finish_reads(&mut app);
 
+        let browser = app.state.browser.as_ref().unwrap();
         assert_eq!(
             browser.listed_directory,
             temp.path().canonicalize().unwrap()
@@ -4544,24 +5551,37 @@ mod tests {
             browser.selected_path(),
             Some(folder.canonicalize().unwrap())
         );
+        assert_eq!(app.state.directory, folder.canonicalize().unwrap());
+        assert_eq!(app.state.mode, ViewMode::Grid);
+        assert_eq!(entry_names(&app), ["image.jpg"]);
     }
 
     #[test]
-    fn browser_launch_for_file_lists_parent_and_selects_file() {
+    fn browser_launch_for_file_lists_parent_selects_file_and_previews_it() {
         let temp = tempdir().unwrap();
         let image = temp.path().join("image.jpg");
         touch(&image);
-        let launch = resolve_launch(std::slice::from_ref(&image), None).unwrap();
+        touch(&temp.path().join("other.jpg"));
+        let view = [
+            std::ffi::OsStr::new("--view"),
+            std::ffi::OsStr::new("browser"),
+        ];
 
-        let browser = browser_state_for_launch(&launch, false, &["jpg".to_owned()])
-            .unwrap()
-            .unwrap();
+        let mut app = launch(&[view[0], view[1], image.as_os_str()]).unwrap();
+        app.start_launch_load();
+        finish_reads(&mut app);
 
+        let browser = app.state.browser.as_ref().unwrap();
         assert_eq!(
             browser.listed_directory,
             temp.path().canonicalize().unwrap()
         );
         assert_eq!(browser.selected_path(), Some(image.canonicalize().unwrap()));
+        assert_eq!(app.state.mode, ViewMode::Preview);
+        assert_eq!(
+            app.state.current_path(),
+            Some(image.canonicalize().unwrap())
+        );
     }
 
     #[test]
@@ -4571,14 +5591,18 @@ mod tests {
         let second = temp.path().join("second.jpg");
         touch(&first);
         touch(&second);
-        let launch = resolve_launch(&[first, second], None).unwrap();
+        let view = [
+            std::ffi::OsStr::new("--view"),
+            std::ffi::OsStr::new("browser"),
+        ];
 
-        assert!(
-            browser_state_for_launch(&launch, false, &["jpg".to_owned()])
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(initial_view_mode_for_launch(&launch), ViewMode::Grid);
+        let mut app = launch(&[view[0], view[1], first.as_os_str(), second.as_os_str()]).unwrap();
+        app.start_launch_load();
+        finish_reads(&mut app);
+
+        assert!(app.state.browser.is_none());
+        assert_eq!(app.state.mode, ViewMode::Grid);
+        assert_eq!(entry_names(&app), ["first.jpg", "second.jpg"]);
     }
 
     fn controlled_decode_queue(
@@ -4640,20 +5664,73 @@ mod tests {
             results
                 .send(DecodeResult {
                     key,
+                    index: 0,
                     work_epoch: app.decoder.work_epoch.load(Ordering::Acquire),
                     image: Ok(egui::ColorImage::new([1, 1], egui::Color32::WHITE)),
                     _memory_permit: None,
                 })
                 .unwrap();
         }
+        // Small textures fit one frame's upload budget together.
         let output = frame_output(&mut app, &ctx, true, 7.0);
-        assert_eq!(app.previews.entries.len(), 1);
-        assert_eq!(output.textures_delta.set.len(), 1);
-        assert_eq!(repaint_delay(&output), Duration::ZERO);
-        let output = frame_output(&mut app, &ctx, true, 8.0);
         assert_eq!(app.previews.entries.len(), 2);
-        assert_eq!(output.textures_delta.set.len(), 1);
+        assert_eq!(output.textures_delta.set.len(), 2);
         assert!(app.inflight.is_empty());
+        let output = frame_output(&mut app, &ctx, true, 8.0);
+        assert!(output.textures_delta.set.is_empty());
+        assert!(
+            repaint_delay(&output) > Duration::from_secs(60),
+            "nothing left to upload"
+        );
+    }
+
+    #[test]
+    fn large_textures_are_spread_over_frames_by_the_upload_budget() {
+        let temp = tempdir().unwrap();
+        let entries = ["a.jpg", "b.jpg", "c.jpg"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                media_entry(
+                    temp.path().join(name),
+                    MediaKind::Image(ImageKind::Jpeg),
+                    index,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut app = GuiApp::new(
+            app_state(entries.clone(), 0),
+            None,
+            true,
+            false,
+            temp.path().to_path_buf(),
+        );
+        let (_jobs, results) = controlled_decode_queue(&mut app);
+        let ctx = egui::Context::default();
+        app.state.mode = ViewMode::Grid;
+        // The first frame uploads egui's own font texture.
+        frame_output(&mut app, &ctx, true, 0.0);
+        // Each 2048x2048 texture is half of a frame's upload budget.
+        let side = 2048;
+        assert_eq!(side * side * 4 * 2, UPLOAD_BYTES_PER_FRAME);
+        for (index, entry) in entries.iter().enumerate() {
+            results
+                .send(DecodeResult {
+                    key: TexKey::for_entry(entry, Variant::Thumb, 0),
+                    index,
+                    work_epoch: app.decoder.work_epoch.load(Ordering::Acquire),
+                    image: Ok(egui::ColorImage::new([side, side], egui::Color32::WHITE)),
+                    _memory_permit: None,
+                })
+                .unwrap();
+        }
+
+        let output = frame_output(&mut app, &ctx, true, 1.0);
+        assert_eq!(output.textures_delta.set.len(), 2);
+        assert_eq!(repaint_delay(&output), Duration::ZERO, "more is waiting");
+        let output = frame_output(&mut app, &ctx, true, 2.0);
+        assert_eq!(output.textures_delta.set.len(), 1);
+        assert_eq!(app.thumbs.entries.len(), 3);
     }
 
     #[test]
@@ -4844,6 +5921,7 @@ mod tests {
             }),
             sort_mode: SortMode::NameAsc,
             locale: None,
+            required_file: None,
         };
         app.begin_read(
             ReadJob::Blocked {
@@ -4855,6 +5933,7 @@ mod tests {
                 directory: directory.to_path_buf(),
                 selected_files: None,
                 preferred: None,
+                preferred_chosen: false,
                 required_file: None,
                 mode: ViewMode::Grid,
                 target: directory.to_path_buf(),
@@ -4862,6 +5941,1103 @@ mod tests {
             }),
         );
         (started_rx, release_tx)
+    }
+
+    /// Start loading `directory`, pausing the scan once it has published
+    /// `after_entries` entries.
+    fn gated_view_load(
+        app: &mut GuiApp,
+        directory: &Path,
+        after_entries: usize,
+        preferred: Option<PathBuf>,
+    ) -> (Receiver<()>, Sender<()>) {
+        let (reached_tx, reached_rx) = flume::bounded(1);
+        let (release_tx, release_rx) = flume::bounded(1);
+        let job = ReadJob::Media {
+            scope: MediaRefreshScope::Directory(ScanOptions {
+                root: directory.to_path_buf(),
+                recursive: app.state.recursive,
+                include_hidden: false,
+                extensions: app.state.extensions.clone(),
+            }),
+            sort_mode: app.state.sort_mode,
+            locale: None,
+            required_file: None,
+        };
+        app.begin_read(
+            ReadJob::Gated {
+                after_entries,
+                reached: reached_tx,
+                release: release_rx,
+                job: Box::new(job),
+            },
+            ReadEffect::Load(ViewLoad {
+                directory: directory.to_path_buf(),
+                selected_files: None,
+                preferred,
+                preferred_chosen: false,
+                required_file: None,
+                mode: ViewMode::Grid,
+                target: directory.to_path_buf(),
+                browser: None,
+            }),
+        );
+        (reached_rx, release_tx)
+    }
+
+    /// Drain scan results until `done`, recording the entry names after each
+    /// drain that changed them.
+    fn pump_until(app: &mut GuiApp, done: impl Fn(&GuiApp) -> bool) -> Vec<Vec<String>> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut snapshots = vec![entry_names(app)];
+        while !done(app) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scan did not progress: {}",
+                app.status
+            );
+            app.drain_refresh_results();
+            let names = entry_names(app);
+            if snapshots.last() != Some(&names) {
+                snapshots.push(names);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        snapshots
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// Create files in this order, so their creation and modification times
+    /// increase in it.
+    fn touch_in_time_order(root: &Path, files: &[&str]) {
+        let base = std::time::SystemTime::now() - Duration::from_secs(1000);
+        for (index, name) in files.iter().enumerate() {
+            let path = root.join(name);
+            touch(&path);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base + Duration::from_secs(index as u64 * 10))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn partial_scan_results_are_shown_and_usable_before_the_scan_completes() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            touch(&root.join(format!("{name}.jpg")));
+        }
+        let mut app = app_for_browser_tests(&root);
+        app.state.sort_mode = SortMode::NameAsc;
+        let ctx = egui::Context::default();
+        let (reached, release) = gated_view_load(&mut app, &root, 3, None);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        pump_until(&mut app, |app| app.state.entries.len() == 3);
+        assert_eq!(entry_names(&app), names(&["a.jpg", "b.jpg", "c.jpg"]));
+        assert!(app.stream_active(), "the scan is still running");
+        assert!(!app.media_actions_blocked());
+        assert!(
+            app.read_status()
+                .unwrap()
+                .starts_with("scanning… 3 media files in 1 folders")
+        );
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::L)]);
+        assert_eq!(app.state.current_index, 1, "navigation works mid-scan");
+        assert!(
+            !app.inflight.is_empty(),
+            "thumbnails of what was found are requested mid-scan"
+        );
+        app.toggle_queue_current_and_select_next_media();
+        assert_eq!(app.state.queue_count(), 1);
+
+        release.send(()).unwrap();
+        finish_reads(&mut app);
+        assert_eq!(app.state.entries.len(), 8);
+        assert_eq!(app.state.queue_count(), 1, "queued mid-scan stays queued");
+        assert!(app.view_complete);
+        assert_eq!(app.status, "scanned 8 media files");
+    }
+
+    #[test]
+    fn a_name_sorted_recursive_scan_only_ever_appends() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for folder in ["Zulu/inner", "alpha", "Ärm", "beta"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in [
+            "Zulu/a.jpg",
+            "Zulu/inner/b.jpg",
+            "alpha/Z.jpg",
+            "alpha/y.jpg",
+            "Ärm/é.jpg",
+            "beta/1.jpg",
+            "top.jpg",
+            "Ä.jpg",
+        ] {
+            touch(&root.join(file));
+        }
+        let mut app = app_for_browser_tests(&root);
+        app.set_recursive(true);
+        let (reached, release) = gated_view_load(&mut app, &root, 2, None);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut snapshots = pump_until(&mut app, |app| app.state.entries.len() == 2);
+        release.send(()).unwrap();
+        snapshots.extend(pump_until(&mut app, |app| app.pending_read.is_none()));
+
+        for pair in snapshots.windows(2) {
+            assert!(
+                pair[1].starts_with(&pair[0]),
+                "entries moved while streaming: {:?} -> {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let mut sorted = app.state.entries.clone();
+        sorted.reverse();
+        sorter::sort_entries(&mut sorted, SortMode::NameAsc, None);
+        assert_eq!(
+            app.state
+                .entries
+                .iter()
+                .map(|e| &e.path)
+                .collect::<Vec<_>>(),
+            sorted.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+        assert_eq!(app.state.entries.len(), 8);
+    }
+
+    #[test]
+    fn a_rescan_mid_stream_cancels_the_old_scan_cleanly() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            touch(&root.join(format!("{name}.jpg")));
+        }
+        let mut app = app_for_browser_tests(&root);
+        app.state.sort_mode = SortMode::NameAsc;
+        let ctx = egui::Context::default();
+        let (reached, release) = gated_view_load(&mut app, &root, 2, None);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        pump_until(&mut app, |app| app.state.entries.len() == 2);
+        let stale = app.read_generation;
+        touch(&root.join("added.jpg"));
+
+        // Shift+R rescans while the first scan is still paused mid-stream.
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::R,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+        );
+        assert_ne!(app.read_generation, stale);
+        release.send(()).unwrap();
+        finish_reads(&mut app);
+
+        assert_eq!(
+            entry_names(&app),
+            names(&[
+                "a.jpg",
+                "added.jpg",
+                "b.jpg",
+                "c.jpg",
+                "d.jpg",
+                "e.jpg",
+                "f.jpg"
+            ])
+        );
+        let unique = app
+            .state
+            .entries
+            .iter()
+            .map(|entry| &entry.path)
+            .collect::<HashSet<_>>();
+        assert_eq!(unique.len(), app.state.entries.len(), "no duplicates");
+        assert!(app.view_complete);
+        // Nothing from the cancelled scan arrives later.
+        std::thread::sleep(Duration::from_millis(50));
+        app.drain_refresh_results();
+        assert_eq!(app.state.entries.len(), 7);
+    }
+
+    /// Start a scan of a folder whose name order a, b, c, d differs from its
+    /// time order (c, a, d, b oldest first), sorted by `sort_mode`, and pause
+    /// it once it has shown a, b, c. Nothing has been chosen: the selection
+    /// is on a, the first entry found.
+    fn paused_time_sorted_scan(
+        sort_mode: SortMode,
+    ) -> (tempfile::TempDir, PathBuf, GuiApp, Sender<()>) {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        touch_in_time_order(&root, &["c.jpg", "a.jpg", "d.jpg", "b.jpg"]);
+        let mut app = app_for_browser_tests(&root);
+        app.state.sort_mode = sort_mode;
+        let (reached, release) = gated_view_load(&mut app, &root, 3, None);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        pump_until(&mut app, |app| app.state.entries.len() == 3);
+        // While scanning, entries arrive in scan (name) order.
+        assert_eq!(entry_names(&app), names(&["a.jpg", "b.jpg", "c.jpg"]));
+        assert!(
+            app.read_status()
+                .unwrap()
+                .ends_with("sorting when the scan completes")
+        );
+        assert_eq!(app.state.current_path(), Some(root.join("a.jpg")));
+        assert!(app.selection_automatic);
+        (temp, root, app, release)
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Click at `pos`: hover, press, release, one frame each.
+    fn click_at(app: &mut GuiApp, ctx: &egui::Context, pos: egui::Pos2) {
+        run_frame(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        run_frame(app, ctx, vec![pointer_button(pos, true)]);
+        run_frame(app, ctx, vec![pointer_button(pos, false)]);
+    }
+
+    /// The centre of grid cell `slot` in the default test window.
+    fn grid_cell_center(app: &GuiApp, slot: usize) -> egui::Pos2 {
+        let pitch = CELL + 8.0;
+        let (row, col) = (slot / app.grid_cols, slot % app.grid_cols);
+        // The central panel's margin is 8 points.
+        egui::pos2(
+            8.0 + col as f32 * pitch + CELL / 2.0,
+            8.0 + row as f32 * pitch + CELL / 2.0,
+        )
+    }
+
+    #[test]
+    fn an_untouched_selection_moves_to_the_first_entry_after_the_final_time_sort() {
+        for (sort_mode, order) in [
+            (SortMode::Newest, ["b.jpg", "d.jpg", "a.jpg", "c.jpg"]),
+            (SortMode::Oldest, ["c.jpg", "a.jpg", "d.jpg", "b.jpg"]),
+        ] {
+            let (_temp, root, mut app, release) = paused_time_sorted_scan(sort_mode);
+            let ctx = egui::Context::default();
+            run_frame(&mut app, &ctx, Vec::new());
+
+            release.send(()).unwrap();
+            finish_reads(&mut app);
+
+            assert_eq!(entry_names(&app), names(&order), "{sort_mode:?}");
+            assert_eq!(app.state.current_index, 0, "{sort_mode:?}");
+            assert_eq!(app.state.current_path(), Some(root.join(order[0])));
+            assert!(app.scroll_to_current);
+            assert!(
+                app.selection_automatic,
+                "still nothing chosen, so a later reorder moves it too"
+            );
+        }
+    }
+
+    #[test]
+    fn a_selection_the_user_chose_survives_the_final_time_sort() {
+        type Action = fn(&mut GuiApp, &egui::Context);
+        // Each action leaves `selected` selected; in the final order it is
+        // not the first entry, so keeping it is not a jump to the top.
+        let cases: [(&str, SortMode, Action, &str, Option<&str>); 7] = [
+            (
+                "keyboard move",
+                SortMode::Newest,
+                |app, ctx| {
+                    run_frame(app, ctx, vec![key_press(egui::Key::L)]);
+                    run_frame(app, ctx, vec![key_press(egui::Key::L)]);
+                },
+                "c.jpg",
+                None,
+            ),
+            (
+                "click",
+                SortMode::Newest,
+                |app, ctx| {
+                    let pos = grid_cell_center(app, 2);
+                    click_at(app, ctx, pos);
+                },
+                "c.jpg",
+                None,
+            ),
+            (
+                "queue toggle",
+                SortMode::Oldest,
+                |app, ctx| run_frame(app, ctx, vec![key_press(egui::Key::D)]),
+                "b.jpg",
+                Some("a.jpg"),
+            ),
+            (
+                "unqueue",
+                SortMode::Newest,
+                |app, ctx| run_frame(app, ctx, vec![key_press(egui::Key::U)]),
+                "a.jpg",
+                None,
+            ),
+            (
+                "open with enter",
+                SortMode::Newest,
+                |app, ctx| run_frame(app, ctx, vec![key_press(egui::Key::Enter)]),
+                "a.jpg",
+                None,
+            ),
+            (
+                "open with g",
+                SortMode::Newest,
+                |app, ctx| run_frame(app, ctx, vec![key_press(egui::Key::G)]),
+                "a.jpg",
+                None,
+            ),
+            (
+                "home",
+                SortMode::Newest,
+                |app, ctx| run_frame(app, ctx, vec![key_press(egui::Key::Home)]),
+                "a.jpg",
+                None,
+            ),
+        ];
+        for (action_name, sort_mode, action, selected, queued) in cases {
+            let (_temp, root, mut app, release) = paused_time_sorted_scan(sort_mode);
+            let ctx = egui::Context::default();
+            run_frame(&mut app, &ctx, Vec::new());
+            action(&mut app, &ctx);
+            assert_eq!(
+                app.state.current_path(),
+                Some(root.join(selected)),
+                "{action_name}"
+            );
+            assert!(!app.selection_automatic, "{action_name}");
+            let queue = app.state.delete_queue.clone();
+            assert_eq!(
+                queue.iter().cloned().collect::<Vec<_>>(),
+                queued
+                    .map(|name| root.join(name))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{action_name}"
+            );
+
+            release.send(()).unwrap();
+            finish_reads(&mut app);
+
+            assert_eq!(entry_names(&app).len(), 4, "{action_name}");
+            assert_eq!(
+                app.state.current_path(),
+                Some(root.join(selected)),
+                "{action_name}"
+            );
+            assert_ne!(app.state.current_index, 0, "{action_name}");
+            assert!(app.scroll_to_current, "{action_name}");
+            assert_eq!(
+                app.state.delete_queue, queue,
+                "a reorder never changes what is queued ({action_name})"
+            );
+        }
+    }
+
+    /// A folder of 60 files whose name order is the reverse of their time
+    /// order, scanned oldest first and paused after 59 entries: enough rows
+    /// that the grid scrolls. The selection is on f00, the first found; the
+    /// sort puts it last.
+    fn paused_scrollable_time_sorted_scan() -> (tempfile::TempDir, PathBuf, GuiApp, Sender<()>) {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let files = (0..60)
+            .rev()
+            .map(|n| format!("f{n:02}.jpg"))
+            .collect::<Vec<_>>();
+        touch_in_time_order(&root, &files.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut app = app_for_browser_tests(&root);
+        app.state.sort_mode = SortMode::Oldest;
+        let (reached, release) = gated_view_load(&mut app, &root, 59, None);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        pump_until(&mut app, |app| app.state.entries.len() == 59);
+        assert_eq!(app.state.current_path(), Some(root.join("f00.jpg")));
+        (temp, root, app, release)
+    }
+
+    #[test]
+    fn scrolling_the_grid_leaves_the_selection_automatic() {
+        let (_temp, root, mut app, release) = paused_scrollable_time_sorted_scan();
+        let ctx = egui::Context::default();
+        let over_grid = egui::pos2(600.0, 400.0);
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(over_grid)]);
+        assert_eq!(app.last_visible_rows.start, 0);
+
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -600.0),
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for _ in 0..10 {
+            run_frame(&mut app, &ctx, Vec::new());
+        }
+        assert!(
+            app.last_visible_rows.start > 0,
+            "the wheel scrolled the grid"
+        );
+        assert!(app.selection_automatic);
+
+        // The sort replaces what is on screen; an entry the user never
+        // picked is not kept, so the view shows the new first entry.
+        release.send(()).unwrap();
+        finish_reads(&mut app);
+        assert_eq!(app.state.current_index, 0);
+        assert_eq!(app.state.current_path(), Some(root.join("f59.jpg")));
+        for _ in 0..3 {
+            run_frame(&mut app, &ctx, Vec::new());
+        }
+        assert_eq!(app.last_visible_rows.start, 0);
+    }
+
+    #[test]
+    fn a_launch_on_a_file_keeps_that_file_through_the_time_sort() {
+        for view in [None, Some("browser")] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            touch_in_time_order(&root, &["c.jpg", "a.jpg", "d.jpg", "b.jpg"]);
+            let file = root.join("a.jpg");
+            let mut args = vec![
+                std::ffi::OsStr::new("--sort"),
+                std::ffi::OsStr::new("newest"),
+            ];
+            if let Some(view) = view {
+                args.extend([std::ffi::OsStr::new("--view"), std::ffi::OsStr::new(view)]);
+            }
+            args.push(file.as_os_str());
+            let mut app = launch(&args).unwrap();
+            app.start_launch_load();
+            finish_reads(&mut app);
+
+            assert_eq!(
+                entry_names(&app),
+                names(&["b.jpg", "d.jpg", "a.jpg", "c.jpg"]),
+                "{view:?}"
+            );
+            assert_eq!(app.state.current_path(), Some(file.clone()), "{view:?}");
+            assert_eq!(app.state.current_index, 2, "{view:?}");
+            assert!(!app.selection_automatic, "{view:?}");
+            if view.is_some() {
+                let browser = app.state.browser.as_ref().unwrap();
+                assert_eq!(browser.selected_path(), Some(file));
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_sorted_rescan_leaves_an_automatic_selection_where_it_is() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["a", "b", "c", "d"] {
+            touch(&root.join(format!("{name}.jpg")));
+        }
+        let mut app = app_for_browser_tests(&root);
+        app.state.sort_mode = SortMode::NameAsc;
+        app.rescan();
+        finish_reads(&mut app);
+        // Placed by the app (as a live update does), not chosen.
+        app.state.current_index = 2;
+        assert!(app.selection_automatic);
+
+        let current = app.state.current_path();
+        let (reached, release) = gated_view_load(&mut app, &root, 1, current.clone());
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        pump_until(&mut app, |app| app.state.entries.len() == 2);
+        release.send(()).unwrap();
+        finish_reads(&mut app);
+
+        assert_eq!(
+            entry_names(&app),
+            names(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
+        );
+        assert_eq!(app.state.current_path(), current, "nothing reordered it");
+        assert_eq!(app.state.current_index, 2);
+        assert!(
+            app.selection_automatic,
+            "a rescan carries it over as it was"
+        );
+    }
+
+    #[test]
+    fn a_rescan_keeps_a_chosen_selection_chosen_and_a_new_folder_resets_it() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        touch_in_time_order(&root, &["c.jpg", "a.jpg", "d.jpg", "b.jpg"]);
+        touch_in_time_order(&other, &["y.jpg", "x.jpg"]);
+        let mut app = app_for_browser_tests(&root);
+        app.state.sort_mode = SortMode::Newest;
+        app.rescan();
+        finish_reads(&mut app);
+        assert_eq!(
+            entry_names(&app),
+            names(&["b.jpg", "d.jpg", "a.jpg", "c.jpg"])
+        );
+        app.move_by(2);
+        assert_eq!(app.state.current_path(), Some(root.join("a.jpg")));
+
+        // The rescan streams a in name order first, then sorts: a stays.
+        app.rescan();
+        finish_reads(&mut app);
+        assert_eq!(app.state.current_path(), Some(root.join("a.jpg")));
+        assert!(!app.selection_automatic);
+
+        // Opening another folder starts again from its newest entry.
+        app.queue_directory(other.clone(), None);
+        finish_reads(&mut app);
+        assert!(app.selection_automatic);
+        assert_eq!(app.state.current_path(), Some(other.join("x.jpg")));
+    }
+
+    #[test]
+    fn browser_views_start_on_their_first_entry_unless_a_file_was_picked() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let folder = root.join("folder");
+        let files = root.join("files");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&files).unwrap();
+        touch_in_time_order(&folder, &["c.jpg", "a.jpg", "b.jpg"]);
+        touch_in_time_order(&files, &["q.jpg", "p.jpg", "r.jpg"]);
+        let mut app = app_for_browser_tests(&root);
+        app.state.sort_mode = SortMode::Newest;
+        app.state.browser = Some(
+            BrowserState::for_directory(
+                root.clone(),
+                Some(folder.clone()),
+                HashMap::new(),
+                false,
+                &["jpg".to_owned()],
+            )
+            .unwrap(),
+        );
+
+        // A folder picked in the browser is a new view with nothing chosen.
+        app.apply_browser_selection();
+        finish_reads(&mut app);
+        assert_eq!(app.state.directory, folder);
+        assert_eq!(entry_names(&app), names(&["b.jpg", "a.jpg", "c.jpg"]));
+        assert_eq!(app.state.current_index, 0);
+        assert!(app.selection_automatic);
+        let browser = app.state.browser.as_ref().unwrap();
+        assert_eq!(browser.selected_path(), Some(folder.clone()));
+
+        // Entering a folder of files selects its first file by name; that
+        // is the browser's default, not a choice, so the preview moves to
+        // the newest file and the browser selection follows it.
+        app.open_browser_directory(files.clone(), None);
+        finish_reads(&mut app);
+        assert_eq!(app.state.mode, ViewMode::Preview);
+        assert_eq!(entry_names(&app), names(&["r.jpg", "p.jpg", "q.jpg"]));
+        assert_eq!(app.state.current_path(), Some(files.join("r.jpg")));
+        assert!(app.selection_automatic);
+        let browser = app.state.browser.as_ref().unwrap();
+        assert_eq!(browser.selected_path(), Some(files.join("r.jpg")));
+
+        // A file picked in the browser is chosen, and a rescan keeps it.
+        app.move_browser_selection(-1);
+        app.apply_browser_selection();
+        finish_reads(&mut app);
+        assert_eq!(app.state.current_path(), Some(files.join("q.jpg")));
+        assert!(!app.selection_automatic);
+        app.rescan();
+        finish_reads(&mut app);
+        assert_eq!(entry_names(&app), names(&["r.jpg", "p.jpg", "q.jpg"]));
+        assert_eq!(app.state.current_path(), Some(files.join("q.jpg")));
+        assert_eq!(app.state.current_index, 2);
+        assert!(!app.selection_automatic);
+        let browser = app.state.browser.as_ref().unwrap();
+        assert_eq!(browser.selected_path(), Some(files.join("q.jpg")));
+    }
+
+    #[test]
+    fn exif_capture_times_refine_a_time_sort_once_following_the_selection_rule() {
+        use crate::metadata::tests::write_jpeg_with_capture_time;
+        // (chosen, selected at the end, its index)
+        for (chosen, selected, index) in [(false, "b.jpg", 0), (true, "a.jpg", 2)] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            // File times say a < b < c; capture times say a < c < b.
+            for (name, captured) in [
+                ("a.jpg", "2021:01:01 00:00:00"),
+                ("b.jpg", "2023:01:01 00:00:00"),
+                ("c.jpg", "2022:01:01 00:00:00"),
+            ] {
+                write_jpeg_with_capture_time(&root.join(name), captured);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut app = app_for_browser_tests(&root);
+            app.state.sort_mode = SortMode::Newest;
+            let (reached, release) = gated_view_load(&mut app, &root, 1, None);
+            reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            pump_until(&mut app, |app| app.state.entries.len() == 1);
+            assert_eq!(app.state.current_path(), Some(root.join("a.jpg")));
+            if chosen {
+                app.choose_selection();
+            }
+            release.send(()).unwrap();
+
+            pump_until(&mut app, |app| {
+                app.pending_read.is_none() && app.time_sort_refinement.is_none()
+            });
+
+            // File times alone sort c, b, a: the refinement reordered it.
+            assert_eq!(entry_names(&app), names(&["b.jpg", "c.jpg", "a.jpg"]));
+            assert_eq!(app.state.current_path(), Some(root.join(selected)));
+            assert_eq!(app.state.current_index, index);
+            assert_eq!(app.selection_automatic, !chosen);
+            assert!(app.state.entries.iter().all(|entry| entry.exif_attempted));
+            assert!(
+                app.state
+                    .entries
+                    .iter()
+                    .all(|entry| entry.exif_date.is_some())
+            );
+        }
+    }
+
+    /// An app showing `names` (all images unless named `.mp4`) in that
+    /// order with `current` selected, whose current order came from a
+    /// Newest time sort with refinement generation 1.
+    fn refinable_app(names: &[&str], current: usize) -> GuiApp {
+        let entries = names
+            .iter()
+            .enumerate()
+            .map(|(order, name)| {
+                let kind = if name.ends_with(".mp4") {
+                    MediaKind::Video(VideoKind::Mp4)
+                } else {
+                    MediaKind::Image(ImageKind::Jpeg)
+                };
+                media_entry(PathBuf::from(name), kind, order)
+            })
+            .collect();
+        let mut app = GuiApp::new(
+            app_state(entries, current),
+            None,
+            true,
+            false,
+            PathBuf::from("/tmp/media"),
+        );
+        app.state.sort_mode = SortMode::Newest;
+        app.time_sort_refinement = Some(1);
+        app
+    }
+
+    fn refined_order(order: &[&str]) -> TimeSortRefinement {
+        TimeSortRefinement {
+            generation: 1,
+            sort_mode: SortMode::Newest,
+            updates: Vec::new(),
+            order: Some(order.iter().map(PathBuf::from).collect()),
+        }
+    }
+
+    #[test]
+    fn a_refinement_moves_an_automatic_selection_to_the_new_first_entry() {
+        let mut app = refinable_app(&["a.jpg", "b.jpg", "c.jpg"], 0);
+        assert!(app.selection_automatic);
+        app.handle_time_sort_refinement(refined_order(&["c.jpg", "a.jpg", "b.jpg"]));
+        assert_eq!(app.state.current_index, 0);
+        assert_eq!(app.state.current_path(), Some(PathBuf::from("c.jpg")));
+        assert!(app.scroll_to_current);
+
+        let mut app = refinable_app(&["a.jpg", "b.jpg", "c.jpg"], 0);
+        app.choose_selection();
+        app.handle_time_sort_refinement(refined_order(&["c.jpg", "a.jpg", "b.jpg"]));
+        assert_eq!(app.state.current_path(), Some(PathBuf::from("a.jpg")));
+        assert_eq!(app.state.current_index, 1);
+    }
+
+    #[test]
+    fn an_automatic_jump_stops_the_video_of_the_entry_it_leaves() {
+        let mut app = refinable_app(&["a.mp4", "b.jpg"], 0);
+        app.active_video = Some(ActiveVideo {
+            handle: video::PlaybackHandle::test_handle(PathBuf::from("a.mp4"), false),
+            texture: None,
+            position: Duration::ZERO,
+            duration: None,
+            ended: false,
+        });
+        app.handle_time_sort_refinement(refined_order(&["b.jpg", "a.mp4"]));
+        assert_eq!(app.state.current_path(), Some(PathBuf::from("b.jpg")));
+        assert!(app.active_video.is_none());
+
+        // With the same first entry nothing changes, so nothing stops.
+        let mut app = refinable_app(&["a.mp4", "b.jpg"], 0);
+        app.active_video = Some(ActiveVideo {
+            handle: video::PlaybackHandle::test_handle(PathBuf::from("a.mp4"), false),
+            texture: None,
+            position: Duration::ZERO,
+            duration: None,
+            ended: false,
+        });
+        app.handle_time_sort_refinement(refined_order(&["a.mp4", "b.jpg"]));
+        assert!(app.active_video.is_some());
+    }
+
+    #[test]
+    fn an_automatic_jump_to_a_video_autoplays_it_only_when_armed() {
+        let temp = tempdir().unwrap();
+        let video = temp.path().join("v.mp4");
+        for armed in [false, true] {
+            let mut app = refinable_app(&["a.jpg", video.to_str().unwrap()], 0);
+            app.selection_autoplay_armed = armed;
+            app.handle_time_sort_refinement(refined_order(&[video.to_str().unwrap(), "a.jpg"]));
+            assert_eq!(app.state.current_path(), Some(video.clone()));
+            assert_eq!(
+                app.active_video
+                    .as_ref()
+                    .map(|active| active.handle.path().to_path_buf()),
+                armed.then(|| video.clone()),
+                "armed: {armed}"
+            );
+            app.stop_active_video();
+        }
+    }
+
+    #[test]
+    fn a_stale_time_sort_refinement_is_ignored() {
+        let entries = ["a.jpg", "b.jpg"]
+            .into_iter()
+            .enumerate()
+            .map(|(order, name)| {
+                media_entry(
+                    PathBuf::from(name),
+                    MediaKind::Image(ImageKind::Jpeg),
+                    order,
+                )
+            })
+            .collect();
+        let mut app = GuiApp::new(
+            app_state(entries, 0),
+            None,
+            true,
+            false,
+            PathBuf::from("/tmp/media"),
+        );
+        app.state.sort_mode = SortMode::Newest;
+        app.choose_selection();
+        let refinement = |generation, sort_mode| TimeSortRefinement {
+            generation,
+            sort_mode,
+            updates: Vec::new(),
+            order: Some(vec![PathBuf::from("b.jpg"), PathBuf::from("a.jpg")]),
+        };
+
+        app.time_sort_refinement = Some(2);
+        app.handle_time_sort_refinement(refinement(1, SortMode::Newest));
+        app.handle_time_sort_refinement(refinement(2, SortMode::Oldest));
+        assert_eq!(entry_names(&app), names(&["a.jpg", "b.jpg"]));
+
+        app.handle_time_sort_refinement(refinement(2, SortMode::Newest));
+        assert_eq!(entry_names(&app), names(&["b.jpg", "a.jpg"]));
+        assert_eq!(app.state.current_path(), Some(PathBuf::from("a.jpg")));
+        // It applies once.
+        app.handle_time_sort_refinement(TimeSortRefinement {
+            order: Some(vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")]),
+            ..refinement(2, SortMode::Newest)
+        });
+        assert_eq!(entry_names(&app), names(&["b.jpg", "a.jpg"]));
+    }
+
+    #[test]
+    fn an_inactive_window_pauses_a_scan_which_resumes_without_restarting() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["a", "b", "c", "d"] {
+            touch(&root.join(format!("{name}.jpg")));
+        }
+        let mut app = app_for_browser_tests(&root);
+        app.state.sort_mode = SortMode::NameAsc;
+        let (reached, release) = gated_view_load(&mut app, &root, 2, None);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        pump_until(&mut app, |app| app.state.entries.len() == 2);
+        let generation = app.read_generation;
+
+        app.handle_focus_change(false);
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        app.drain_refresh_results();
+        assert_eq!(app.state.entries.len(), 2, "the scan pauses while inactive");
+        assert!(app.stream_active());
+
+        app.handle_focus_change(true);
+        finish_reads(&mut app);
+        assert_eq!(app.read_generation, generation, "the same scan finished");
+        assert_eq!(
+            entry_names(&app),
+            names(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"])
+        );
+    }
+
+    #[test]
+    fn irrelevant_changes_during_a_scan_do_not_force_a_rescan_after_it() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        touch(&root.join("a.jpg"));
+        touch(&root.join("b.jpg"));
+        let ctx = egui::Context::default();
+        let mut app = watcher_test_app(&ctx, &root);
+        app.state.sort_mode = SortMode::NameAsc;
+        let (reached, release) = gated_view_load(&mut app, &root, 1, None);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        pump_until(&mut app, |app| app.state.entries.len() == 1);
+
+        fs::write(root.join("notes.txt"), b"not media").unwrap();
+        fs::create_dir(root.join(".cache")).unwrap();
+        fs::write(root.join(".cache").join("c.jpg"), b"hidden").unwrap();
+        // Three debounce periods: long enough for these events to arrive.
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        while std::time::Instant::now() < deadline {
+            run_frame(&mut app, &ctx, Vec::new());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!app.deferred_live_refresh_pending);
+
+        // A media change does count, and is refreshed once the scan is done.
+        touch(&root.join("c.jpg"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !app.deferred_live_refresh_pending {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no live event arrived"
+            );
+            run_frame(&mut app, &ctx, Vec::new());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        release.send(()).unwrap();
+        finish_reads(&mut app);
+        app.flush_deferred_live_refresh();
+        assert!(app.media_refresh_inflight);
+    }
+
+    #[test]
+    fn a_sort_change_mid_scan_is_applied_when_the_scan_completes() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        touch_in_time_order(&root, &["c.jpg", "a.jpg", "b.jpg"]);
+        let mut app = app_for_browser_tests(&root);
+        app.state.sort_mode = SortMode::NameAsc;
+        let ctx = egui::Context::default();
+        let (reached, release) = gated_view_load(&mut app, &root, 1, None);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        pump_until(&mut app, |app| app.state.entries.len() == 1);
+        let generation = app.read_generation;
+
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::T)]);
+        assert_eq!(app.state.sort_mode, SortMode::Newest);
+        assert_eq!(
+            app.read_generation, generation,
+            "the scan was not interrupted"
+        );
+        release.send(()).unwrap();
+        finish_reads(&mut app);
+
+        assert_eq!(entry_names(&app), names(&["b.jpg", "a.jpg", "c.jpg"]));
+        assert_eq!(app.state.sort_mode, SortMode::Newest);
+        // Nothing was chosen: the newest is selected, not the first found.
+        assert_eq!(app.state.current_index, 0);
+        assert!(app.selection_automatic);
+    }
+
+    #[test]
+    fn a_sort_change_mid_scan_keeps_a_chosen_selection() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        touch_in_time_order(&root, &["c.jpg", "a.jpg", "b.jpg"]);
+        let mut app = app_for_browser_tests(&root);
+        app.state.sort_mode = SortMode::NameAsc;
+        let ctx = egui::Context::default();
+        let (reached, release) = gated_view_load(&mut app, &root, 2, None);
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        pump_until(&mut app, |app| app.state.entries.len() == 2);
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::L)]);
+        assert_eq!(app.state.current_path(), Some(root.join("b.jpg")));
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::T)]);
+        assert_eq!(app.state.sort_mode, SortMode::Newest);
+        release.send(()).unwrap();
+        finish_reads(&mut app);
+
+        assert_eq!(entry_names(&app), names(&["b.jpg", "a.jpg", "c.jpg"]));
+        // b happens to be newest; sort oldest first to see it kept.
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::T)]);
+        finish_reads(&mut app);
+        assert_eq!(entry_names(&app), names(&["c.jpg", "a.jpg", "b.jpg"]));
+        assert_eq!(app.state.current_path(), Some(root.join("b.jpg")));
+        assert_eq!(app.state.current_index, 2);
+    }
+
+    #[test]
+    fn an_idle_sort_change_moves_only_an_automatic_selection_to_the_first_entry() {
+        for chosen in [false, true] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            touch_in_time_order(&root, &["c.jpg", "a.jpg", "b.jpg"]);
+            let mut app = app_for_browser_tests(&root);
+            app.state.sort_mode = SortMode::NameAsc;
+            let ctx = egui::Context::default();
+            app.rescan();
+            finish_reads(&mut app);
+            assert_eq!(entry_names(&app), names(&["a.jpg", "b.jpg", "c.jpg"]));
+            assert!(app.selection_automatic);
+            if chosen {
+                run_frame(&mut app, &ctx, vec![key_press(egui::Key::L)]);
+            }
+            let before = app.state.current_path();
+
+            run_frame(&mut app, &ctx, vec![key_press(egui::Key::T)]);
+            finish_reads(&mut app);
+
+            assert_eq!(entry_names(&app), names(&["b.jpg", "a.jpg", "c.jpg"]));
+            if chosen {
+                assert_eq!(app.state.current_path(), before);
+                assert_eq!(app.state.current_index, 0, "b is newest");
+                // Oldest first moves b to the end, and it stays selected.
+                run_frame(&mut app, &ctx, vec![key_press(egui::Key::T)]);
+                finish_reads(&mut app);
+                assert_eq!(app.state.current_path(), before);
+                assert_eq!(app.state.current_index, 2);
+            } else {
+                assert_eq!(app.state.current_path(), Some(root.join("b.jpg")));
+                assert_eq!(app.state.current_index, 0);
+                run_frame(&mut app, &ctx, vec![key_press(egui::Key::T)]);
+                finish_reads(&mut app);
+                assert_eq!(entry_names(&app), names(&["c.jpg", "a.jpg", "b.jpg"]));
+                assert_eq!(app.state.current_path(), Some(root.join("c.jpg")));
+                assert_eq!(app.state.current_index, 0);
+            }
+            assert!(app.scroll_to_current);
+        }
+    }
+
+    #[test]
+    fn a_selected_entry_the_rescan_does_not_find_is_dropped_when_it_completes() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        touch(&root.join("a.jpg"));
+        touch(&root.join("b.jpg"));
+        touch(&root.join("sub").join("c.jpg"));
+        let mut app = app_for_browser_tests(&root);
+        app.set_recursive(true);
+        app.rescan();
+        finish_reads(&mut app);
+        assert_eq!(app.state.entries.len(), 3);
+        app.set_current_index(2);
+        assert_eq!(
+            app.state.current_path(),
+            Some(root.join("sub").join("c.jpg"))
+        );
+
+        // r: recursion off. The flat scan never finds the selected entry.
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::R)]);
+        finish_reads(&mut app);
+
+        assert_eq!(entry_names(&app), names(&["a.jpg", "b.jpg"]));
+        assert_eq!(app.state.current_index, 1);
+        assert_eq!(app.state.sort_mode, SortMode::Discovered);
+        assert!(app.view_complete);
+    }
+
+    #[test]
+    fn a_rescan_keeps_the_selected_entry_in_place_while_its_folder_streams() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["a", "b", "c", "m", "x", "y"] {
+            touch(&root.join(format!("{name}.jpg")));
+        }
+        let mut app = app_for_browser_tests(&root);
+        app.state.sort_mode = SortMode::NameAsc;
+        app.rescan();
+        finish_reads(&mut app);
+        app.state.mode = ViewMode::Preview;
+        let selected = root.join("m.jpg");
+        app.set_current_index(3);
+        assert_eq!(app.state.current_path(), Some(selected.clone()));
+
+        let (reached, release) = gated_view_load(&mut app, &root, 2, Some(selected.clone()));
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        pump_until(&mut app, |app| app.state.entries.len() == 3);
+        // What the scan found so far goes in front of the selected entry.
+        assert_eq!(entry_names(&app), names(&["a.jpg", "b.jpg", "m.jpg"]));
+        assert_eq!(app.state.current_path(), Some(selected.clone()));
+
+        release.send(()).unwrap();
+        finish_reads(&mut app);
+        assert_eq!(
+            entry_names(&app),
+            names(&["a.jpg", "b.jpg", "c.jpg", "m.jpg", "x.jpg", "y.jpg"])
+        );
+        assert_eq!(app.state.current_path(), Some(selected));
+    }
+
+    #[test]
+    fn deleting_during_a_scan_keeps_the_streamed_list_intact() {
+        for delete in [
+            &["a.jpg"][..],
+            &["a.jpg", "b.jpg"],
+            &["m.jpg"],
+            &["b.jpg", "m.jpg"],
+        ] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            for name in ["a", "b", "c", "m", "x", "y"] {
+                touch(&root.join(format!("{name}.jpg")));
+            }
+            let mut app = app_for_browser_tests(&root);
+            app.dry_run = false;
+            app.state.sort_mode = SortMode::NameAsc;
+            app.rescan();
+            finish_reads(&mut app);
+            app.state.mode = ViewMode::Preview;
+            let selected = root.join("m.jpg");
+            app.set_current_index(3);
+
+            // The scan has found a and b and is held before c; m is shown
+            // ahead of the scan reaching it.
+            let (reached, release) = gated_view_load(&mut app, &root, 2, Some(selected));
+            reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            pump_until(&mut app, |app| app.state.entries.len() == 3);
+            assert_eq!(entry_names(&app), names(&["a.jpg", "b.jpg", "m.jpg"]));
+
+            for name in delete {
+                app.state.delete_queue.insert(root.join(name));
+            }
+            app.confirm_delete();
+            assert_eq!(app.state.queue_count(), 0, "deleting {delete:?}");
+
+            release.send(()).unwrap();
+            finish_reads(&mut app);
+            let expected = ["a.jpg", "b.jpg", "c.jpg", "m.jpg", "x.jpg", "y.jpg"]
+                .into_iter()
+                .filter(|name| !delete.contains(name))
+                .collect::<Vec<_>>();
+            assert_eq!(entry_names(&app), names(&expected), "deleting {delete:?}");
+        }
     }
 
     #[test]
@@ -4912,7 +7088,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_directory_intent_wins_and_focus_suspends_then_reissues_it() {
+    fn latest_directory_intent_wins_and_focus_pauses_rather_than_restarts_the_scan() {
         let temp = tempdir().unwrap();
         let first = temp.path().join("first");
         let second = temp.path().join("second");
@@ -4924,16 +7100,24 @@ mod tests {
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         let stale = app.read_generation;
         app.queue_directory(second.clone(), None);
-        let before_focus_loss = app.read_generation;
+        let latest = app.read_generation;
         app.handle_focus_change(false);
-        app.handle_read_result(stale, Ok(ReadOutput::Media(Vec::new())));
-        app.handle_read_result(before_focus_loss, Ok(ReadOutput::Media(Vec::new())));
+        // A stale update cannot start a view.
+        app.handle_stream_update(MediaStreamUpdate {
+            generation: stale,
+            started: true,
+            ..MediaStreamUpdate::default()
+        });
         assert_eq!(app.state.directory, temp.path());
-        assert!(!app.read_inflight);
+        // Focus loss pauses the latest scan on its worker instead of
+        // dropping it, so it is neither reissued nor restarted on return.
+        assert_eq!(app.read_generation, latest);
+        assert!(app.read_inflight);
         assert!(app.pending_read.is_some());
         release.send(()).unwrap();
         app.handle_focus_change(true);
         finish_reads(&mut app);
+        assert_eq!(app.read_generation, latest);
         assert_eq!(app.state.directory, second);
         assert_eq!(app.state.entries.len(), 1);
         app.handle_read_result(stale, Err("old failure".to_owned()));
@@ -5025,6 +7209,7 @@ mod tests {
         results
             .send(DecodeResult {
                 key: old.key,
+                index: old.index,
                 work_epoch: old.work_epoch,
                 image: Ok(egui::ColorImage::new([1, 1], egui::Color32::WHITE)),
                 _memory_permit: None,
@@ -5038,6 +7223,7 @@ mod tests {
         results
             .send(DecodeResult {
                 key: current.key,
+                index: current.index,
                 work_epoch: current.work_epoch,
                 image: Ok(egui::ColorImage::new([1, 1], egui::Color32::WHITE)),
                 _memory_permit: None,
@@ -5298,19 +7484,9 @@ mod tests {
         let folder = temp.path().join("folder");
         fs::create_dir(&folder).unwrap();
         touch(&folder.join("image.jpg"));
-        let launch = resolve_launch(std::slice::from_ref(&folder), None).unwrap();
-        let entries = scan_launch_entries(&launch, false, false, &["jpg".to_owned()]).unwrap();
-        let mut state = AppState::new(
-            launch.directory().to_path_buf(),
-            false,
-            false,
-            MediaMode::Image,
-            vec!["jpg".to_owned()],
-            SortMode::Discovered,
-            entries,
-        );
-        state.mode = initial_view_mode_for_launch(&launch);
-        let mut app = GuiApp::new(state, None, true, false, folder.clone());
+        let mut app = launch(&[folder.as_os_str()]).unwrap();
+        app.start_launch_load();
+        finish_reads(&mut app);
 
         let ctx = egui::Context::default();
         run_frame(&mut app, &ctx, Vec::new());
@@ -5620,9 +7796,14 @@ mod tests {
         let image = temp.path().join("image.jpg");
         touch(&video);
         touch(&image);
-        let launch = resolve_launch(std::slice::from_ref(&video), None).unwrap();
+        let filter = [
+            std::ffi::OsStr::new("--file_ext"),
+            std::ffi::OsStr::new("jpg"),
+        ];
 
-        let error = scan_launch_entries(&launch, false, false, &["jpg".to_owned()]).unwrap_err();
+        let error = launch(&[filter[0], filter[1], video.as_os_str()])
+            .err()
+            .expect("a filtered-out file is a launch error");
 
         assert!(error.to_string().contains("excluded by the active filters"));
         assert!(error.to_string().contains("clip.mp4"));
@@ -5637,11 +7818,21 @@ mod tests {
         touch(&image);
         touch(&video);
         touch(&ignored);
-        let launch = resolve_launch(&[video.clone(), ignored, image.clone()], None).unwrap();
-
-        let entries =
-            scan_launch_entries(&launch, false, false, &["jpg".to_owned(), "mp4".to_owned()])
-                .unwrap();
+        let filter = [
+            std::ffi::OsStr::new("--file_ext"),
+            std::ffi::OsStr::new("jpg,mp4"),
+        ];
+        let mut app = launch(&[
+            filter[0],
+            filter[1],
+            video.as_os_str(),
+            ignored.as_os_str(),
+            image.as_os_str(),
+        ])
+        .unwrap();
+        app.start_launch_load();
+        finish_reads(&mut app);
+        let entries = app.state.entries.clone();
 
         assert_eq!(
             entries
@@ -5698,19 +7889,22 @@ mod tests {
     }
 
     #[test]
-    fn rescan_invalidates_decodes_and_clears_pending_deletions() {
+    fn rescan_keeps_decodes_of_unchanged_files_and_clears_pending_deletions() {
         let temp = tempdir().unwrap();
-        let image = temp.path().join("image.jpg");
-        touch(&image);
+        let root = temp.path().canonicalize().unwrap();
+        let unchanged = root.join("unchanged.jpg");
+        let changed = root.join("changed.jpg");
+        touch(&unchanged);
+        touch(&changed);
         let entries = scan_directory(ScanOptions {
-            root: temp.path().canonicalize().unwrap(),
+            root: root.clone(),
             recursive: false,
             include_hidden: false,
             extensions: vec!["jpg".to_owned()],
         })
         .unwrap();
         let mut state = AppState::new(
-            temp.path().canonicalize().unwrap(),
+            root.clone(),
             false,
             false,
             MediaMode::Image,
@@ -5718,21 +7912,52 @@ mod tests {
             SortMode::Discovered,
             entries,
         );
-        state.delete_queue.insert(image.clone());
-        let mut app = GuiApp::new(state, None, true, false, temp.path().to_path_buf());
-        let generation = app.decode_generation;
-        fs::write(&image, b"replacement content").unwrap();
+        state.delete_queue.insert(unchanged.clone());
+        state.delete_queue.insert(changed.clone());
+        let mut app = GuiApp::new(state, None, true, false, root.clone());
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "thumb",
+            egui::ColorImage::new([1, 1], egui::Color32::WHITE),
+            egui::TextureOptions::default(),
+        );
+        for entry in &app.state.entries {
+            app.thumbs
+                .put(TexKey::for_entry(entry, Variant::Thumb, 0), texture.clone());
+        }
+        fs::write(&changed, b"replacement content").unwrap();
 
         app.rescan();
         finish_reads(&mut app);
 
-        assert_eq!(app.decode_generation, generation.wrapping_add(1));
         assert!(app.state.delete_queue.is_empty());
-        assert_eq!(
-            app.state.entries[0].file_len,
-            b"replacement content".len() as u64
+        assert!(app.status.contains("cleared 2 queued deletion"));
+        let entry = |path: &Path| {
+            app.state
+                .entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .unwrap()
+                .clone()
+        };
+        let changed_entry = entry(&changed);
+        assert_eq!(changed_entry.file_len, b"replacement content".len() as u64);
+        assert!(
+            app.thumbs.contains(&TexKey::for_entry(
+                &entry(&unchanged),
+                Variant::Thumb,
+                app.decode_generation
+            )),
+            "an unchanged file keeps its thumbnail across a rescan"
         );
-        assert!(app.status.contains("cleared 1 queued deletion"));
+        assert!(
+            !app.thumbs.contains(&TexKey::for_entry(
+                &changed_entry,
+                Variant::Thumb,
+                app.decode_generation
+            )),
+            "a changed file needs a new thumbnail"
+        );
     }
 
     #[test]
@@ -5799,6 +8024,20 @@ mod tests {
         assert_ne!(before, after);
     }
 
+    fn file_change(path: &str) -> ChangedPath {
+        ChangedPath {
+            path: PathBuf::from(path),
+            is_dir: false,
+        }
+    }
+
+    fn folder_change(path: &str) -> ChangedPath {
+        ChangedPath {
+            path: PathBuf::from(path),
+            is_dir: true,
+        }
+    }
+
     #[test]
     fn live_event_scope_respects_recursive_and_selected_file_modes() {
         let directory = PathBuf::from("/tmp/media");
@@ -5811,30 +8050,236 @@ mod tests {
             SortMode::Discovered,
             Vec::new(),
         );
-        assert!(path_affects_media_state(
-            Path::new("/tmp/media/image.jpg"),
+        let known = HashSet::new();
+        let affects =
+            |path: &ChangedPath, state: &AppState| path_affects_media_state(path, state, &known);
+        assert!(affects(&file_change("/tmp/media/image.jpg"), &state));
+        assert!(affects(&file_change("/tmp/media/IMAGE.JPG"), &state));
+        assert!(!affects(
+            &file_change("/tmp/media/nested/image.jpg"),
             &state
         ));
-        assert!(!path_affects_media_state(
-            Path::new("/tmp/media/nested/image.jpg"),
-            &state
-        ));
+        assert!(
+            !affects(&folder_change("/tmp/media/nested"), &state),
+            "a flat view ignores subfolders"
+        );
+        assert!(affects(&folder_change("/tmp/media"), &state));
 
         state.recursive = true;
-        assert!(path_affects_media_state(
-            Path::new("/tmp/media/nested/image.jpg"),
-            &state
-        ));
+        assert!(affects(&file_change("/tmp/media/nested/image.jpg"), &state));
 
         state.selected_files = Some(IndexSet::from([directory.join("chosen.jpg")]));
-        assert!(path_affects_media_state(
-            Path::new("/tmp/media/chosen.jpg"),
+        assert!(affects(&file_change("/tmp/media/chosen.jpg"), &state));
+        assert!(!affects(&file_change("/tmp/media/unrelated.jpg"), &state));
+    }
+
+    #[test]
+    fn live_events_that_cannot_change_the_media_list_are_ignored() {
+        let mut state = AppState::new(
+            PathBuf::from("/tmp/media"),
+            true,
+            false,
+            MediaMode::Both,
+            vec!["jpg".to_owned()],
+            SortMode::NameAsc,
+            Vec::new(),
+        );
+        let known = HashSet::from([PathBuf::from("/tmp/media/removed-folder")]);
+        let affects =
+            |path: &ChangedPath, state: &AppState| path_affects_media_state(path, state, &known);
+
+        assert!(!affects(&file_change("/tmp/media/notes.txt"), &state));
+        assert!(!affects(
+            &file_change("/tmp/media/nested/build.log"),
             &state
         ));
-        assert!(!path_affects_media_state(
-            Path::new("/tmp/media/unrelated.jpg"),
+        assert!(!affects(
+            &file_change("/tmp/media/.cache/thumb.jpg"),
             &state
         ));
+        assert!(!affects(
+            &file_change("/tmp/media/nested/.git/index"),
+            &state
+        ));
+        assert!(!affects(&folder_change("/tmp/media/.hidden"), &state));
+        assert!(!affects(&file_change("/tmp/elsewhere/a.jpg"), &state));
+        // Folder changes always count: a folder brings or takes its media.
+        assert!(affects(&folder_change("/tmp/media/new-folder"), &state));
+        assert!(
+            affects(&file_change("/tmp/media/removed-folder"), &state),
+            "a removed folder is recognised from the scan, since it can no longer be stat'ed"
+        );
+        assert!(affects(&file_change("/tmp/media/nested/a.jpg"), &state));
+
+        state.include_hidden = true;
+        assert!(affects(&file_change("/tmp/media/.cache/thumb.jpg"), &state));
+        // A hidden root is still the view itself.
+        state.directory = PathBuf::from("/tmp/.media");
+        assert!(affects(&file_change("/tmp/.media/a.jpg"), &state));
+        state.include_hidden = false;
+        assert!(affects(&file_change("/tmp/.media/a.jpg"), &state));
+    }
+
+    fn watcher_test_app(ctx: &egui::Context, root: &Path) -> GuiApp {
+        let mut app = app_for_browser_tests(root);
+        app.attach_watcher(ctx);
+        app.rescan();
+        finish_reads(&mut app);
+        run_frame(&mut app, ctx, Vec::new());
+        app.watcher.as_ref().unwrap().wait_until_registered();
+        app
+    }
+
+    #[test]
+    fn watch_registration_never_blocks_a_frame() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("nested").join("deeper")).unwrap();
+        touch(&root.join("nested").join("a.jpg"));
+        let ctx = egui::Context::default();
+        let mut app = watcher_test_app(&ctx, &root);
+        let (started, release) = app.watcher.as_ref().unwrap().block_next_registration();
+
+        // r: recursive, which loads the tree and then watches its folders.
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::R)]);
+        finish_reads(&mut app);
+        run_frame(&mut app, &ctx, Vec::new());
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("registration of the recursive tree started");
+        // The registrar is now stalled inside that registration.
+        for _ in 0..5 {
+            let start = Instant::now();
+            run_frame(&mut app, &ctx, vec![key_press(egui::Key::Questionmark)]);
+            assert!(
+                start.elapsed() < Duration::from_millis(500),
+                "a frame waited for watch registration"
+            );
+        }
+        assert_eq!(app.state.entries.len(), 1);
+
+        release.send(()).unwrap();
+        let status = app.watcher.as_ref().unwrap().wait_until_registered();
+        assert_eq!(status.error, None);
+    }
+
+    #[test]
+    fn recursive_view_watches_exactly_the_folders_it_scanned() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("root");
+        for folder in ["a/b", ".hidden/inner", "c"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside");
+            fs::create_dir_all(outside.join("deep")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = watcher_test_app(&ctx, &root);
+
+        app.set_recursive(true);
+        app.rescan();
+        finish_reads(&mut app);
+        run_frame(&mut app, &ctx, Vec::new());
+        let watcher = app.watcher.as_ref().unwrap();
+        watcher.wait_until_registered();
+
+        let watched = watcher.watched_paths();
+        let expected = if PER_FOLDER_WATCHES {
+            ["", "a", "a/b", "c"]
+                .into_iter()
+                .map(|folder| WatchPath::new(root.join(folder), false))
+                .map(|watch| WatchPath::new(watch.path.components().collect(), false))
+                .collect::<HashSet<_>>()
+        } else {
+            HashSet::from([WatchPath::new(root.clone(), true)])
+        };
+        assert_eq!(watched, expected);
+    }
+
+    #[test]
+    fn an_unchanged_watch_set_is_not_sent_again() {
+        let temp = tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = watcher_test_app(&ctx, temp.path());
+        let requests = app.watcher.as_ref().unwrap().request_count();
+
+        for _ in 0..10 {
+            run_frame(&mut app, &ctx, Vec::new());
+        }
+
+        assert_eq!(app.watcher.as_ref().unwrap().request_count(), requests);
+    }
+
+    #[test]
+    fn registration_failures_and_polling_reach_the_status_bar_once() {
+        let temp = tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = watcher_test_app(&ctx, temp.path());
+        let requests = app.watcher.as_ref().unwrap().request_count();
+
+        app.watcher.as_ref().unwrap().inject_status(WatchStatus {
+            polling: true,
+            error: Some("failed to watch /x: limit reached".to_owned()),
+            ..WatchStatus::default()
+        });
+        run_frame(&mut app, &ctx, Vec::new());
+        assert_eq!(
+            app.status,
+            "live watch update failed: failed to watch /x: limit reached"
+        );
+        app.status = "something else".to_owned();
+        for _ in 0..5 {
+            run_frame(&mut app, &ctx, Vec::new());
+        }
+        assert_eq!(app.status, "something else", "reported once per change");
+        assert_eq!(
+            app.watcher.as_ref().unwrap().request_count(),
+            requests,
+            "a failed set is not retried every frame"
+        );
+
+        app.watcher.as_ref().unwrap().inject_status(WatchStatus {
+            polling: true,
+            ..WatchStatus::default()
+        });
+        run_frame(&mut app, &ctx, Vec::new());
+        assert_eq!(app.watcher_error, None);
+        assert!(app.last_watch_status.polling);
+    }
+
+    #[test]
+    fn switching_to_polling_is_reported() {
+        let temp = tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = watcher_test_app(&ctx, temp.path());
+        app.last_watch_status.polling = false;
+
+        app.watcher.as_ref().unwrap().inject_status(WatchStatus {
+            polling: true,
+            ..WatchStatus::default()
+        });
+        run_frame(&mut app, &ctx, Vec::new());
+
+        assert_eq!(app.status, "live watching via polling fallback");
+    }
+
+    #[test]
+    fn toggling_recursion_switches_the_default_sort_but_keeps_an_explicit_one() {
+        let temp = tempdir().unwrap();
+        let mut app = app_for_browser_tests(temp.path());
+        app.set_recursive(true);
+        assert_eq!(app.state.sort_mode, SortMode::NameAsc);
+        app.set_recursive(false);
+        assert_eq!(app.state.sort_mode, SortMode::Discovered);
+
+        app.resort(SortMode::Newest);
+        finish_reads(&mut app);
+        app.set_recursive(true);
+        assert_eq!(app.state.sort_mode, SortMode::Newest);
     }
 
     #[test]
@@ -6414,68 +8859,12 @@ mod tests {
 }
 
 pub fn run(cli: Cli) -> Result<()> {
-    let launch = resolve_launch(&cli.paths, cli.directory.as_deref())?;
-    let extensions = cli.resolved_extensions();
-    let sort_mode = cli.initial_sort_mode();
-    let mut entries = scan_launch_entries(&launch, cli.recursive, cli.hidden, &extensions)?;
-    sorter::sort_entries(&mut entries, sort_mode, cli.locale.as_deref());
-    let directory = launch.directory().to_path_buf();
-    let initial_file = launch.initial_file().cloned();
-    let empty_media_target = launch.empty_media_target();
-
-    let mut state = AppState::new(
-        directory,
-        cli.recursive,
-        cli.hidden,
-        MediaMode::from(cli.media),
-        extensions,
-        sort_mode,
-        entries,
-    );
-    if let LaunchTarget::SelectedFiles { files, .. } = &launch {
-        state.selected_files = Some(files.iter().cloned().collect());
-    }
-    state.mode = initial_view_mode_for_launch(&launch);
-    // An unreadable listing shouldn't abort a launch that would otherwise
-    // succeed — fall back to the normal view and report it in the status bar.
-    let mut browser_launch_error = None;
-    if cli.view == CliViewMode::Browser {
-        match browser_state_for_launch(&launch, cli.hidden, &state.extensions) {
-            Ok(browser) => state.browser = browser,
-            Err(error) => {
-                tracing::warn!(%error, "browser view unavailable at launch");
-                browser_launch_error = Some(error);
-            }
-        }
-    }
-    // Start positioned on the requested file (after sorting).
-    if let Some(file) = &initial_file
-        && let Some(index) = state.entries.iter().position(|entry| entry.path == *file)
-    {
-        state.current_index = index;
-    }
-    let autoplay_initial_video = should_autoplay_initial_video(&state, initial_file.as_deref());
+    let mut app = prepare_launch(&cli)?;
     tracing::debug!(
-        directory = %state.directory.display(),
-        file = ?initial_file,
-        selected_files = state.selected_files.as_ref().map(IndexSet::len).unwrap_or(0),
-        start_index = state.current_index,
-        count = state.entries.len(),
-        "opened"
+        directory = %app.state.directory.display(),
+        selected_files = app.state.selected_files.as_ref().map(IndexSet::len).unwrap_or(0),
+        "opening"
     );
-    let mut app = GuiApp::new(
-        state,
-        cli.locale.clone(),
-        cli.dry_run_delete,
-        cli.auto_next,
-        empty_media_target,
-    );
-    if autoplay_initial_video {
-        app.pending_initial_video_autoplay = app.state.current_path();
-    }
-    if let Some(error) = browser_launch_error {
-        app.status = format!("browser failed: {error:#}");
-    }
 
     let options = eframe::NativeOptions {
         // Avoid the NVIDIA/Wayland swap_buffers wait observed during workspace switches.
@@ -6490,11 +8879,101 @@ pub fn run(cli: Cli) -> Result<()> {
         options,
         Box::new(move |cc| {
             app.attach_watcher(&cc.egui_ctx);
+            app.start_launch_load();
             Ok(Box::new(app))
         }),
     )
     .map_err(|error| anyhow!("eframe failed: {error}"))?;
     Ok(())
+}
+
+/// Everything about a launch that can be decided without listing a folder.
+/// The window opens with this state and the folder loads in the background
+/// (see [`GuiApp::start_launch_load`]), so nothing scans before it exists.
+fn prepare_launch(cli: &Cli) -> Result<GuiApp> {
+    let launch = resolve_launch(&cli.paths, cli.directory.as_deref())?;
+    let extensions = cli.resolved_extensions();
+    // One file is cheap to check, and a filtered-out file is still a launch error.
+    let initial_entry = launch_file_entry(&launch, &extensions)?;
+    let browser_launch =
+        cli.view == CliViewMode::Browser && matches!(launch, LaunchTarget::Directory { .. });
+    let mut state = AppState::new(
+        launch.directory().to_path_buf(),
+        cli.recursive,
+        cli.hidden,
+        MediaMode::from(cli.media),
+        extensions,
+        default_sort_mode(cli.initial_sort_mode(), cli.sort.is_some(), cli.recursive),
+        Vec::new(),
+    );
+    if let LaunchTarget::SelectedFiles { files, .. } = &launch {
+        state.selected_files = Some(files.iter().cloned().collect());
+    }
+    state.mode = initial_view_mode_for_launch(&launch);
+    // The requested file is shown at once while its folder loads. A browser
+    // launch lists the browser's folder first, which then loads the file.
+    if !browser_launch && let Some(entry) = &initial_entry {
+        state.entries = vec![entry.clone()];
+    }
+    let mut app = GuiApp::new(
+        state,
+        cli.locale.clone(),
+        cli.dry_run_delete,
+        cli.auto_next,
+        launch.empty_media_target(),
+    );
+    app.sort_explicit = cli.sort.is_some();
+    app.pending_initial_video_autoplay = initial_entry
+        .as_ref()
+        .filter(|entry| entry.media_kind.is_video())
+        .map(|entry| entry.path.clone());
+    app.launch_plan = Some(LaunchPlan {
+        initial_file: launch.initial_file().cloned(),
+        browser_target: browser_launch.then(|| {
+            launch
+                .initial_file()
+                .cloned()
+                .unwrap_or_else(|| launch.directory().to_path_buf())
+        }),
+    });
+    Ok(app)
+}
+
+/// How the first load of a launch proceeds once the window exists.
+struct LaunchPlan {
+    initial_file: Option<PathBuf>,
+    /// Open the browser on this path's folder, selecting it.
+    browser_target: Option<PathBuf>,
+}
+
+/// Without an explicit `--sort`, a recursive view sorts by name (path
+/// order), which a scan streams in final order; a flat view keeps the order
+/// files were discovered in.
+fn default_sort_mode(requested: SortMode, explicit: bool, recursive: bool) -> SortMode {
+    if explicit {
+        requested
+    } else if recursive {
+        SortMode::NameAsc
+    } else {
+        SortMode::Discovered
+    }
+}
+
+/// The entry for a launch's requested file, or an error if the active filters
+/// exclude it. One `stat` (and, for `.ts`, a short probe) of one named file.
+fn launch_file_entry(launch: &LaunchTarget, extensions: &[String]) -> Result<Option<MediaEntry>> {
+    let Some(initial_file) = launch.initial_file() else {
+        return Ok(None);
+    };
+    scan_files(std::slice::from_ref(initial_file), extensions)?
+        .pop()
+        .map(Some)
+        .ok_or_else(|| {
+            anyhow!(
+                "requested file is unsupported or excluded by the active filters: {}",
+                initial_file.display()
+            )
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6590,37 +9069,10 @@ fn resolve_selected_files(paths: &[PathBuf]) -> Result<LaunchTarget> {
     Ok(LaunchTarget::SelectedFiles { directory, files })
 }
 
-fn scan_launch_entries(
-    launch: &LaunchTarget,
-    recursive: bool,
-    include_hidden: bool,
-    extensions: &[String],
-) -> Result<Vec<MediaEntry>> {
-    let entries = match launch {
-        LaunchTarget::Directory { directory, .. } => scan_directory(ScanOptions {
-            root: directory.clone(),
-            recursive,
-            include_hidden,
-            extensions: extensions.to_vec(),
-        }),
-        LaunchTarget::SelectedFiles { files, .. } => scan_files(files, extensions),
-    }?;
-    if let LaunchTarget::Directory {
-        initial_file: Some(initial_file),
-        ..
-    } = launch
-        && !entries.iter().any(|entry| &entry.path == initial_file)
-    {
-        return Err(anyhow!(
-            "requested file is unsupported or excluded by the active filters: {}",
-            initial_file.display()
-        ));
-    }
-    Ok(entries)
-}
-
 #[cfg(test)]
 fn scan_state_entries(state: &AppState) -> Result<Vec<MediaEntry>> {
+    use crate::scanner::scan_directory;
+
     if let Some(selected_files) = &state.selected_files {
         let files = selected_files.iter().cloned().collect::<Vec<_>>();
         scan_files(&files, &state.extensions)
@@ -6634,17 +9086,54 @@ fn scan_state_entries(state: &AppState) -> Result<Vec<MediaEntry>> {
     }
 }
 
-fn path_affects_media_state(path: &Path, state: &AppState) -> bool {
+/// Whether a settled change can alter the media list. Changes under hidden
+/// folders (unless hidden files are shown) and files outside the active
+/// extensions are ignored; folder changes count in a recursive view, where a
+/// new, removed or renamed folder adds or drops its media.
+fn path_affects_media_state(
+    changed: &ChangedPath,
+    state: &AppState,
+    known_directories: &HashSet<PathBuf>,
+) -> bool {
+    let path = changed.path.as_path();
     if let Some(selected_files) = &state.selected_files {
         return selected_files
             .iter()
             .any(|file| path == file || file.parent().is_some_and(|parent| path == parent));
     }
-    if state.recursive {
+    let in_scope = if state.recursive {
         path_is_within(path, &state.directory)
     } else {
         path_affects_flat_directory(path, &state.directory)
+    };
+    if !in_scope {
+        return false;
     }
+    let Ok(relative) = path.strip_prefix(&state.directory) else {
+        return false;
+    };
+    if relative.as_os_str().is_empty() {
+        // The root itself changed (removed, renamed, or replaced).
+        return true;
+    }
+    if !state.include_hidden
+        && relative
+            .components()
+            .any(|component| crate::scanner::is_hidden_name(component.as_os_str()))
+    {
+        return false;
+    }
+    if changed.is_dir || known_directories.contains(path) {
+        return state.recursive;
+    }
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            state
+                .extensions
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(extension))
+        })
 }
 
 fn path_affects_flat_directory(path: &Path, directory: &Path) -> bool {

@@ -17,8 +17,10 @@ The core safety and privacy invariants are:
   cache files.
 - Directory scans and the browser skip symlinks.
 - Direct file and multi-file launches reject symlinks before canonicalization.
-- A successful rescan invalidates decoded media and clears the delete queue, so
-  a replacement file must be reviewed and queued again.
+- A rescan clears the delete queue once its new view starts to show, so a
+  replacement file must be reviewed and queued again. Decoded media is keyed
+  by path, size and modification time, so only files whose identity is
+  unchanged keep their decoded textures.
 - Deletion is limited to the active canonical directory or explicit selected
   file set.
 - Deletion refuses symlinks, non-files, and files whose size or modification
@@ -43,15 +45,27 @@ The core safety and privacy invariants are:
   the complete library.
 
 `src/scanner.rs`
-: Performs flat scans with `read_dir`, recursive scans with `jwalk`, extension
-  filtering, symlink rejection, and MPEG-TS probing for ambiguous `.ts` files.
+: Walks folders depth-first in name (path) order with `read_dir`, filtering by
+  extension and directory-entry type before any `stat`, rejecting symlinks,
+  probing ambiguous `.ts` files, and streaming entries and listed folders to a
+  sink.
 
 `src/browser.rs`
 : Reads and classifies one directory for the file-browser pane, preserves
   selection, and sorts folders before files.
 
 `src/sorter.rs` and `src/metadata.rs`
-: Provide locale-aware filename sorting and EXIF/filesystem time sorting.
+: Provide locale-aware path-order name sorting (the same order the scanner
+  walks in) and EXIF/filesystem time sorting.
+
+`src/refresh.rs`
+: Runs view scans (streamed to the UI in batches), sorts, browser listings and
+  live refreshes on a background worker, refines time sorts with EXIF on its
+  own thread, and reads info-overlay metadata on another.
+
+`src/watcher.rs`
+: Registers filesystem watches on a dedicated thread and debounces events,
+  marking folder changes so the UI can ignore irrelevant ones.
 
 `src/decode.rs`
 : Decodes images. JPEGs use libjpeg-turbo scaled decoding against an

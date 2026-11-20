@@ -261,8 +261,14 @@ impl AppState {
         previous: Option<PathBuf>,
     ) {
         self.entries = entries;
-        self.delete_queue
-            .retain(|path| self.entries.iter().any(|entry| &entry.path == path));
+        if !self.delete_queue.is_empty() {
+            let present = self
+                .entries
+                .iter()
+                .map(|entry| &entry.path)
+                .collect::<std::collections::HashSet<_>>();
+            self.delete_queue.retain(|path| present.contains(path));
+        }
 
         self.current_index = previous
             .and_then(|path| self.entries.iter().position(|entry| entry.path == path))

@@ -4,7 +4,6 @@
 
 use std::{
     cmp::Ordering,
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -15,17 +14,18 @@ use eframe::egui;
 
 use crate::{
     scanner,
-    state::{BrowserEntry, BrowserEntryKind, BrowserPaneFocus, BrowserState, MediaKind, SortMode},
+    state::{BrowserEntry, BrowserEntryKind, BrowserState, MediaKind, SortMode},
 };
 
 pub(crate) const BROWSER_DEFAULT_WIDTH: f32 = 320.0;
 pub(crate) const BROWSER_ROW_HEIGHT: f32 = 26.0;
 
 impl BrowserState {
+    #[cfg(test)]
     pub(crate) fn for_directory(
         listed_directory: PathBuf,
         preferred_selection: Option<PathBuf>,
-        remembered_selection: HashMap<PathBuf, PathBuf>,
+        remembered_selection: std::collections::HashMap<PathBuf, PathBuf>,
         include_hidden: bool,
         extensions: &[String],
     ) -> Result<Self> {
@@ -39,10 +39,11 @@ impl BrowserState {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn for_directory_with_sort(
         listed_directory: PathBuf,
         preferred_selection: Option<PathBuf>,
-        mut remembered_selection: HashMap<PathBuf, PathBuf>,
+        mut remembered_selection: std::collections::HashMap<PathBuf, PathBuf>,
         include_hidden: bool,
         extensions: &[String],
         sort_mode: SortMode,
@@ -66,7 +67,7 @@ impl BrowserState {
             listed_directory,
             entries,
             selected_index,
-            focus: BrowserPaneFocus::Browser,
+            focus: crate::state::BrowserPaneFocus::Browser,
             sort_mode,
             remembered_selection,
             scroll_to_selection: true,
@@ -105,6 +106,7 @@ pub(crate) fn listed_directory_for_target(target: &Path) -> PathBuf {
         .unwrap_or_else(|| target.to_path_buf())
 }
 
+#[cfg(test)]
 pub(crate) fn read_browser_entries_with_sort(
     directory: &Path,
     include_hidden: bool,
@@ -164,7 +166,7 @@ pub(crate) fn read_browser_entries_with_sort_cancellable(
         let kind = if file_type.is_dir() {
             BrowserEntryKind::Directory
         } else if file_type.is_file() {
-            browser_file_kind(&path, extensions)
+            browser_file_kind(&path, metadata.len(), extensions)
         } else {
             continue;
         };
@@ -188,7 +190,7 @@ pub(crate) fn read_browser_entries_with_sort_cancellable(
     Ok((!cancelled()).then_some(entries))
 }
 
-fn browser_file_kind(path: &Path, extensions: &[String]) -> BrowserEntryKind {
+fn browser_file_kind(path: &Path, file_len: u64, extensions: &[String]) -> BrowserEntryKind {
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -199,7 +201,8 @@ fn browser_file_kind(path: &Path, extensions: &[String]) -> BrowserEntryKind {
     if allowed && let Some(media_kind) = MediaKind::from_extension(extension.as_deref()) {
         // `.ts` is ambiguous (TypeScript vs MPEG transport stream); reuse the
         // scanner's content probe so the listing matches what a scan accepts.
-        if extension.as_deref() == Some("ts") && !scanner::looks_like_plain_mpeg_ts(path) {
+        if extension.as_deref() == Some("ts") && !scanner::looks_like_plain_mpeg_ts(path, file_len)
+        {
             return BrowserEntryKind::UnsupportedFile;
         }
         BrowserEntryKind::Media(media_kind)
@@ -409,6 +412,8 @@ pub(crate) fn draw_unsupported_file_message(ui: &mut egui::Ui, target: &Path) {
 mod tests {
     use super::*;
 
+    use crate::state::BrowserPaneFocus;
+    use std::collections::HashMap;
     use std::time::{Duration, SystemTime};
 
     use tempfile::tempdir;

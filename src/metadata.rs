@@ -164,7 +164,7 @@ fn parse_exif_datetime(value: String) -> Option<SystemTime> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::state::{ImageKind, MediaKind, SortMode};
     use std::{ffi::OsString, fs::File, path::PathBuf};
@@ -236,6 +236,45 @@ mod tests {
         let error = read_exif_metadata_for_sort(&path).unwrap_err();
 
         assert!(error.to_string().contains("skipping EXIF time sort"));
+    }
+
+    #[test]
+    fn capture_time_is_read_from_exif() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dated.jpg");
+        write_jpeg_with_capture_time(&path, "2020:01:02 03:04:05");
+        let exif = read_exif_metadata(&path).unwrap();
+        assert_eq!(
+            exif.date,
+            parse_exif_datetime("2020:01:02 03:04:05".to_owned())
+        );
+    }
+
+    /// A small JPEG whose EXIF says it was captured at `datetime`.
+    pub(crate) fn write_jpeg_with_capture_time(path: &Path, datetime: &str) {
+        use exif::experimental::Writer;
+        let field = exif::Field {
+            tag: Tag::DateTimeOriginal,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![datetime.as_bytes().to_vec()]),
+        };
+        let mut writer = Writer::new();
+        writer.push_field(&field);
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        writer.write(&mut tiff, false).unwrap();
+        let image = image::RgbImage::new(4, 4);
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image)
+            .unwrap();
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(tiff.get_ref());
+        let mut bytes = jpeg[..2].to_vec();
+        bytes.extend_from_slice(&[0xFF, 0xE1]);
+        bytes.extend_from_slice(&u16::try_from(app1.len() + 2).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&app1);
+        bytes.extend_from_slice(&jpeg[2..]);
+        std::fs::write(path, bytes).unwrap();
     }
 
     fn write_jpeg(path: &Path, width: u32, height: u32) {

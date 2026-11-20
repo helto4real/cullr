@@ -22,7 +22,6 @@ turbojpeg = "1"
 ffmpeg-next = { version = "8.1.0", default-features = true }
 rodio = { version = "0.22.2", default-features = false, features = ["playback"] }
 
-jwalk = "0.8"
 flume = "0.11"
 lru = "0.14"
 indexmap = "2"

@@ -49,9 +49,11 @@ pub fn delete_queued(state: &mut AppState, dry_run: bool) -> DeleteReport {
         for path in &report.deleted {
             state.delete_queue.shift_remove(path);
         }
-        state
-            .entries
-            .retain(|entry| !report.deleted.iter().any(|path| path == &entry.path));
+        let deleted = report
+            .deleted
+            .iter()
+            .collect::<std::collections::HashSet<_>>();
+        state.entries.retain(|entry| !deleted.contains(&entry.path));
         state.clamp_current_index();
     }
 

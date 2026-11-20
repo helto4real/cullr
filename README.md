@@ -61,10 +61,10 @@ Usage: cullr [OPTIONS] [PATH]...
 | --- | --- |
 | `PATH` | Media file(s) or directory to open. One file opens its folder positioned on that file; multiple files open only that explicit set. |
 | `-d, --directory <DIR>` | Directory to open. |
-| `--recursive` | Include media in subdirectories. |
+| `--recursive` | Include media in subdirectories. Sorts by name (folder, then file name) unless `--sort` is given. |
 | `--file_ext <EXTS>` | Comma-separated extensions to include, for example `jpg,png,webp`. |
 | `--media <MEDIA>` | Media type to include: `both`, `image`, or `video`. Defaults to `both`. |
-| `--sort <SORT>` | Initial sort: `newest`, `oldest`, `name`, or `name-desc`. |
+| `--sort <SORT>` | Initial sort: `newest`, `oldest`, `name`, or `name-desc`. Without it, a recursive view sorts by name and a flat view keeps discovery order. |
 | `--view <VIEW>` | Initial view: `auto` or `browser`. Defaults to `auto`. |
 | `--locale <LOCALE>` | Locale to use for name sorting, for example `sv` or `en`. |
 | `--dry-run-delete` | Exercise the delete flow without deleting files. |
@@ -78,6 +78,51 @@ single file that is unsupported or excluded by the active media/extension
 filters returns an error instead of opening a different file from its folder.
 With `--view browser`, a folder launch opens the browser on the parent folder
 with the launched folder highlighted; a file launch highlights that file.
+
+The window opens before anything is scanned. A requested file is shown at
+once while its folder loads around it, and a folder's media appears as the
+scan finds it; the status bar counts files and folders until the scan is
+done.
+
+## Scanning and Sorting
+
+Scans stream: entries are shown, navigable and queueable while the scan
+continues, and their thumbnails start decoding right away. A scan lists each
+folder's names first and reads file metadata only for names with an active
+media extension, so non-media files cost almost nothing. Hidden files and
+folders (unless shown with `--hidden` or `.`) and symlinks are skipped.
+
+Name sorting is path order: a folder's files come first, then each subfolder
+in turn, with every folder and file name compared using the locale's
+collation (`--locale`). Folders are walked in that same order, so a
+name-sorted view, and a discovery-ordered one, streams in its final order
+and entries are only ever added at the end. `name-desc` walks in exactly the
+reverse order. Toggling recursion with `r` switches between name order
+(recursive) and discovery order (flat) unless a sort was chosen with
+`--sort`, `t`, or `n`.
+
+Time sorts cannot be streamed in final order. While scanning, entries appear
+in name order and the status bar says the view sorts when the scan
+completes; then it is sorted once by file time. EXIF capture times are read
+afterwards in the background, and the view is reordered one more time only
+if they change the order. Changing the sort while a scan runs takes effect
+when it completes. Rescanning a view keeps the selected entry shown while
+the folder streams in around it.
+
+Whenever the view is reordered (by those sorts, or by changing the sort
+later), what happens to the selection depends on who put it there. Until
+you choose an entry, the selection is only where the view started, such as
+the first file a scan found, so a reorder selects the new first entry: the
+newest or oldest file, scrolled into view or shown in preview. Once you have
+chosen, the reorder keeps your entry selected and in view. You choose by
+moving the selection with the keyboard, clicking an entry, opening it in
+preview, queueing or unqueueing it, or playing a video; the file you launch
+cullr on, or pick in the browser, counts as chosen too. Scrolling the grid is
+not a choice, so after scrolling around during a scan the completed sort
+still takes you to the first entry. Opening another folder starts unchosen
+again, while a rescan or recursion toggle carries the selection over as it
+was.
+Live updates never move the selection to new files.
 Multiple explicit files still open as the focused grid review set.
 
 ## Keyboard Shortcuts
@@ -155,7 +200,15 @@ directory for filesystem changes. Supported files that are added, removed, or
 replaced in place appear automatically after they have finished writing. Native
 Linux watches use the writer-close event; polling and other backends require the
 file size and modification time to remain stable before refreshing.
-Recursive mode watches the full directory tree. Explicit multi-file launches
+Recursive mode watches exactly the folders the scan listed: on Linux one
+watch per folder, kept in step as folders appear and disappear, so hidden
+folders and symlinked trees the scan skips are never watched; other platforms
+watch the tree natively. Watches are registered on their own thread, so even a
+very large tree never blocks the window, and registration errors and the
+polling fallback are reported in the status bar. Changes that cannot alter
+the view are ignored: files without an active media extension, and anything
+under a hidden folder unless hidden files are shown. Folder changes always
+count in a recursive view. Explicit multi-file launches
 continue to track only the files named on the command line, so unrelated files
 created beside them are not added. Live directory scans, reconciliation, EXIF
 time metadata, and sorting run on a background worker so large refreshes do not
@@ -167,14 +220,17 @@ grid thumbnails remain available.
 
 Manual folder opening, rescanning, sorting, and information metadata reads use
 that same background worker. The existing view stays visible with a loading
-status until the new view is ready. During folder changes and full rescans,
-media actions on the old view are disabled; browser navigation can replace the
-pending request. Failed reads preserve the old data. Watcher notifications are
-coalesced while a manual read is pending and reconciled against the resulting view.
+status until the new folder can be read; from then on the new view streams in.
+Until then, media actions on the old view are disabled; browser navigation can
+replace the pending request. Failed reads preserve the old data. Watcher
+notifications are coalesced while a read is pending and reconciled against the
+resulting view.
 
-When the window is unfocused, reads and image decodes are cooperatively
-cancelled, texture uploads stop, and background repaint requests are suppressed.
-The latest pending manual request is retried when focus returns. Focus loss also
+When the window is unfocused, a running scan and EXIF time sorting pause and
+resume where they were when focus returns, other reads and image decodes are
+cooperatively cancelled, texture uploads stop, and background repaint requests
+are suppressed. Other pending manual requests are retried when focus returns.
+Focus loss also
 pauses video and discards repeat/auto-next actions from completion messages
 processed without focus. Returning focus does not automatically resume video.
 Pausing a video while focused suspends preview decoding, but live library updates
@@ -195,7 +251,18 @@ polling when the platform watcher is unavailable. Automatic updates preserve
 unchanged previews and queued deletions; a queued file is unqueued if it changes
 or disappears. Time sorting skips EXIF reads for source files larger than 64 MiB
 and falls back to filesystem timestamps. `shift+R` remains a full manual rescan
-and intentionally clears the entire delete queue and decoded-media cache.
+and intentionally clears the entire delete queue. Decoded thumbnails and
+previews of files whose size and modification time are unchanged are kept
+across rescans.
+
+Decoded textures are handed to the GPU in byte-budgeted batches, so a
+screenful of thumbnails arrives in a frame or two while a large preview gets a
+frame of its own. Decoding uses every core but one. A video thumbnail reserves
+decode memory for its stream's native frames once the file is open, instead
+of the whole budget, so videos no longer hold up image decodes.
+
+A UI frame that takes longer than 100 ms is logged to stderr at `warn` level,
+which is shown by default, with the time each phase of the frame took.
 
 ## Delete Safety
 
@@ -209,8 +276,10 @@ Before deleting, `cullr` checks that each queued path still belongs to the
 selected directory or explicit selected-file set, is a real file rather than a
 symlink, and has not changed size or modification time since it was scanned.
 `--dry-run-delete` keeps the same flow but leaves all files on disk.
-Every successful rescan clears the delete queue and refreshes decoded media, so
-files must be reviewed and queued again after their on-disk state is refreshed.
+Every rescan clears the delete queue as soon as the new view starts to show,
+so files must be reviewed and queued again after their on-disk state is
+refreshed. Decoded media is kept only for files whose size and modification
+time are unchanged.
 
 ## Development
 

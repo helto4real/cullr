@@ -188,7 +188,9 @@ fn decode_rgba_capped_with_limit(
     if cancelled() {
         return Ok(None);
     }
-    let Some(mut image) = decode_at_most(path, cap, cap, orientation, limit, cancelled)? else {
+    let Some((mut image, pending_orientation)) =
+        decode_at_most(path, cap, cap, orientation, limit, cancelled)?
+    else {
         return Ok(None);
     };
     if cap != u32::MAX && (image.width() > cap || image.height() > cap) {
@@ -197,6 +199,9 @@ fn decode_rgba_capped_with_limit(
         }
         image = image.resize(cap, cap, FilterType::Triangle);
     }
+    // The cap is square, so orienting after the resize gives the same image
+    // while rotating far fewer pixels.
+    image = apply_orientation(image, pending_orientation);
     if cancelled() {
         return Ok(None);
     }
@@ -204,8 +209,10 @@ fn decode_rgba_capped_with_limit(
     Ok((!cancelled()).then_some(image))
 }
 
-/// Decode to an oriented image no smaller than `max_width`x`max_height` while
-/// doing as little work as possible (scaled JPEG decode when applicable).
+/// Decode to an image no smaller than `max_width`x`max_height` while doing as
+/// little work as possible (scaled JPEG decode when applicable). Returns the
+/// orientation still to be applied: none for a JPEG, which is oriented while
+/// it is decoded, and `orientation` for everything else.
 fn decode_at_most(
     path: &Path,
     max_width: u32,
@@ -213,7 +220,7 @@ fn decode_at_most(
     orientation: Option<u16>,
     limit: usize,
     cancelled: &impl Fn() -> bool,
-) -> Result<Option<DynamicImage>> {
+) -> Result<Option<(DynamicImage, Option<u16>)>> {
     if cancelled() {
         return Ok(None);
     }
@@ -229,7 +236,7 @@ fn decode_at_most(
 
     if matches!(reader.format(), Some(ImageFormat::Jpeg)) {
         match decode_jpeg_scaled(path, max_width, max_height, orientation, limit, cancelled) {
-            Ok(Some(image)) => return Ok(Some(image)),
+            Ok(Some(image)) => return Ok(Some((image, None))),
             Ok(None) => return Ok(None),
             Err(error) => {
                 if error.downcast_ref::<DecodeSafetyLimit>().is_some() {
@@ -253,7 +260,7 @@ fn decode_at_most(
     if cancelled() {
         return Ok(None);
     }
-    Ok(Some(apply_orientation(image, orientation)))
+    Ok(Some((image, orientation)))
 }
 
 /// EXIF orientations 5..=8 rotate the image by 90°, swapping its display axes.
@@ -384,6 +391,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn orienting_after_a_square_capped_resize_gives_the_same_dimensions() {
+        let image = DynamicImage::ImageRgb8(image::RgbImage::new(301, 97));
+        for orientation in 1..=8 {
+            let before = apply_orientation(image.clone(), Some(orientation)).resize(
+                64,
+                64,
+                FilterType::Triangle,
+            );
+            let after = apply_orientation(
+                image.resize(64, 64, FilterType::Triangle),
+                Some(orientation),
+            );
+            assert_eq!(
+                (before.width(), before.height()),
+                (after.width(), after.height()),
+                "orientation {orientation}"
+            );
+        }
+    }
+
+    #[test]
     fn caps_oversized_images_on_both_axes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.png");
@@ -510,5 +538,67 @@ mod tests {
         image::codecs::jpeg::JpegEncoder::new(&mut file)
             .encode_image(&image)
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "benchmark: cargo test --release decode::bench -- --ignored --nocapture"]
+    fn bench_png_thumbnail() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("big.png");
+        let image = image::RgbImage::from_fn(2048, 2048, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x ^ y) % 239) as u8])
+        });
+        image.save(&path).unwrap();
+        let median = |mut times: Vec<std::time::Duration>| {
+            times.sort();
+            times[times.len() / 2]
+        };
+        let thumb = (0..7)
+            .map(|_| {
+                let start = Instant::now();
+                decode_rgba_capped(&path, 320).unwrap();
+                start.elapsed()
+            })
+            .collect();
+        let decode_only = (0..7)
+            .map(|_| {
+                let start = Instant::now();
+                image::ImageReader::open(&path)
+                    .unwrap()
+                    .with_guessed_format()
+                    .unwrap()
+                    .decode()
+                    .unwrap();
+                start.elapsed()
+            })
+            .collect();
+        let decoded = image::open(&path).unwrap();
+        let resize = (0..7)
+            .map(|_| {
+                let start = Instant::now();
+                std::hint::black_box(decoded.resize(320, 320, FilterType::Triangle));
+                start.elapsed()
+            })
+            .collect();
+        let area = (0..7)
+            .map(|_| {
+                let start = Instant::now();
+                std::hint::black_box(decoded.thumbnail(320, 320));
+                start.elapsed()
+            })
+            .collect();
+        eprintln!(
+            "2048x2048 PNG thumbnail: {:?} (decode {:?}, triangle resize {:?}, area resize {:?})",
+            median(thumb),
+            median(decode_only),
+            median(resize),
+            median(area)
+        );
     }
 }
