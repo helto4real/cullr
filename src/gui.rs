@@ -32,6 +32,7 @@ use crate::{
         preferred_browser_index,
     },
     cli::{Cli, CliViewMode},
+    clipboard::{FilePaster, ImageClipboard, ImageCopyResult, PasteResult, system_image_writer},
     decode::{
         decode_memory_limit, decode_rgba_capped_cancellable, estimated_color_image_decode_bytes,
     },
@@ -48,6 +49,7 @@ use crate::{
         MediaKind, MediaMode, SortMode, ViewMode, ZoomMode,
     },
     video,
+    vram::{self, PressureChange, VramMonitor, VramReading, VramShortfall},
     watcher::{ChangedPath, MediaWatcher, WatchMessage, WatchPath, WatchStatus, path_is_within},
 };
 
@@ -68,6 +70,9 @@ const PREVIEW_CACHE_ENTRIES: usize = 64;
 const THUMB_CACHE_ENTRIES: usize = 1024;
 const PREVIEW_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const THUMB_CACHE_BYTES: usize = 192 * 1024 * 1024;
+/// Thumbnail budget while free VRAM is low: still more than a screen of grid
+/// cells, so visible thumbnails do not thrash.
+const THUMB_CACHE_PRESSURE_BYTES: usize = 64 * 1024 * 1024;
 const DECODE_QUEUE_CAPACITY: usize = 48;
 const DECODE_RESULT_CAPACITY: usize = 32;
 /// Decoded textures handed to egui per frame. egui uploads every texture a
@@ -479,6 +484,14 @@ fn run_decode(
     }
 }
 
+/// What the preview shows instead of an image the GPU had no memory for.
+fn vram_shortfall_message(name: &str, shortfall: &VramShortfall) -> String {
+    format!(
+        "Not enough free video memory to show {name}\n{}",
+        shortfall.describe()
+    )
+}
+
 fn color_image_from_rgba(image: image::RgbaImage) -> egui::ColorImage {
     let size = [image.width() as usize, image.height() as usize];
     egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw())
@@ -497,6 +510,7 @@ struct TextureCache {
     entries: LruCache<TexKey, egui::TextureHandle>,
     resident_bytes: usize,
     max_bytes: usize,
+    default_max_bytes: usize,
 }
 
 impl TextureCache {
@@ -505,6 +519,26 @@ impl TextureCache {
             entries: LruCache::new(NonZeroUsize::new(max_entries).expect("cache size is nonzero")),
             resident_bytes: 0,
             max_bytes,
+            default_max_bytes: max_bytes,
+        }
+    }
+
+    /// Change the byte budget, evicting least recently used textures down to
+    /// it. The most recently used texture always stays, as with `put`.
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        self.evict_to_budget();
+    }
+
+    fn restore_default_budget(&mut self) {
+        self.set_max_bytes(self.default_max_bytes);
+    }
+
+    fn remove(&mut self, key: &TexKey) {
+        if let Some(handle) = self.entries.pop(key) {
+            self.resident_bytes = self
+                .resident_bytes
+                .saturating_sub(texture_byte_len(&handle));
         }
     }
 
@@ -525,6 +559,10 @@ impl TextureCache {
                 .resident_bytes
                 .saturating_sub(texture_byte_len(&replaced));
         }
+        self.evict_to_budget();
+    }
+
+    fn evict_to_budget(&mut self) {
         while self.resident_bytes > self.max_bytes && self.entries.len() > 1 {
             let Some((_key, evicted)) = self.entries.pop_lru() else {
                 break;
@@ -548,6 +586,17 @@ struct GuiApp {
     video_repaint: video::RepaintSignal,
     previews: TextureCache,
     thumbs: TextureCache,
+    vram: VramMonitor,
+    /// Free VRAM is low: only the shown preview stays cached and nothing is
+    /// prefetched, so the driver can still allocate the window's buffers.
+    vram_pressure: bool,
+    /// Free VRAM at the last reading, when the driver reports it.
+    vram_free_bytes: Option<u64>,
+    /// Textures not shown for lack of VRAM, retried once enough is free.
+    vram_failed: HashMap<TexKey, VramShortfall>,
+    /// Textures created by the last frame, with their sizes, so an upload the
+    /// driver rejected while painting it can be attributed next frame.
+    uploaded_last_frame: Vec<(TexKey, u64)>,
     inflight: HashSet<TexKey>,
     failed: HashMap<TexKey, String>,
     decode_generation: u64,
@@ -632,6 +681,67 @@ struct GuiApp {
     browser_refresh_generation: u64,
     media_refresh_inflight: bool,
     browser_refresh_inflight: bool,
+    /// The file `y` or `Y` yanked last; `p` pastes a copy of it.
+    yank: Option<Yank>,
+    /// Started on the first `Y` and `p`, so the clipboard is only opened
+    /// once something is copied to it.
+    image_clipboard: Option<ImageClipboard>,
+    paster: Option<FilePaster>,
+}
+
+/// A yanked file, shown in the status bar until the next yank.
+struct Yank {
+    path: PathBuf,
+    name: String,
+    content: YankContent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YankContent {
+    /// `y`: the path is on the clipboard.
+    Path,
+    /// `Y`: the image is being decoded for the clipboard.
+    ImageCopying { generation: u64 },
+    /// `Y`: the image is on the clipboard.
+    Image,
+    /// `Y`: the image could not be copied; the file can still be pasted.
+    ImageFailed,
+}
+
+impl Yank {
+    fn status_label(&self) -> String {
+        let detail = match self.content {
+            YankContent::Path => "path",
+            YankContent::ImageCopying { .. } => "copying image…",
+            YankContent::Image => "image",
+            YankContent::ImageFailed => "image failed",
+        };
+        format!("yank: {} ({detail})", self.name)
+    }
+}
+
+/// What a yank acts on.
+struct YankTarget {
+    path: PathBuf,
+    name: String,
+    kind: YankTargetKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YankTargetKind {
+    Image,
+    Video,
+    Folder,
+    OtherFile,
+}
+
+/// What a yank or paste key asked for, applied once the input closure has
+/// released the context: copying text writes to the context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardKey {
+    YankPath,
+    YankContent,
+    Paste,
 }
 
 struct PendingRead {
@@ -781,6 +891,11 @@ impl GuiApp {
             video_repaint: Arc::new(|| {}),
             previews: TextureCache::new(PREVIEW_CACHE_ENTRIES, PREVIEW_CACHE_BYTES),
             thumbs: TextureCache::new(THUMB_CACHE_ENTRIES, THUMB_CACHE_BYTES),
+            vram: VramMonitor::default(),
+            vram_pressure: false,
+            vram_free_bytes: None,
+            vram_failed: HashMap::new(),
+            uploaded_last_frame: Vec::new(),
             inflight: HashSet::new(),
             failed: HashMap::new(),
             decode_generation: 0,
@@ -840,6 +955,9 @@ impl GuiApp {
             browser_refresh_generation: 0,
             media_refresh_inflight: false,
             browser_refresh_inflight: false,
+            yank: None,
+            image_clipboard: None,
+            paster: None,
         }
     }
 
@@ -1442,6 +1560,8 @@ impl GuiApp {
             .collect::<HashSet<_>>();
         self.failed
             .retain(|key, _| present.contains(key.path.as_path()));
+        self.vram_failed
+            .retain(|key, _| present.contains(key.path.as_path()));
         self.status = if self.state.entries.is_empty() {
             empty_media_status(&self.empty_media_target)
         } else {
@@ -1641,7 +1761,11 @@ impl GuiApp {
             Variant::Thumb => self.thumbs.contains(&key),
             _ => self.previews.contains(&key),
         };
-        if cached || self.inflight.contains(&key) || self.failed.contains_key(&key) {
+        if cached
+            || self.inflight.contains(&key)
+            || self.failed.contains_key(&key)
+            || self.vram_failed.contains_key(&key)
+        {
             return;
         }
         match self
@@ -2005,7 +2129,7 @@ impl GuiApp {
                 let variant = self.preview_variant();
                 let current = self.state.current_index;
                 let mut wanted = vec![current];
-                if variant != Variant::Original {
+                if variant != Variant::Original && !self.vram_pressure {
                     for distance in 1..=PREFETCH_RADIUS {
                         wanted.push((current + distance) % len);
                         wanted.push((current + len - (distance % len)) % len);
@@ -2067,6 +2191,7 @@ impl GuiApp {
     fn drain_results(&mut self, ctx: &egui::Context) {
         let start = Instant::now();
         let mut uploaded_bytes = 0usize;
+        self.uploaded_last_frame.clear();
         for _ in 0..self.decoder.result_rx.len() {
             if uploaded_bytes > 0
                 && (uploaded_bytes >= UPLOAD_BYTES_PER_FRAME
@@ -2095,11 +2220,44 @@ impl GuiApp {
             {
                 continue;
             }
+            // A prefetch that finished after VRAM ran low would evict the
+            // shown preview from the single-entry cache; drop it instead.
+            if self.vram_pressure
+                && result.key.variant != Variant::Thumb
+                && result.index != self.state.current_index
+            {
+                continue;
+            }
             match result.image {
                 Ok(color) => {
+                    let texture_bytes = u64::try_from(color.pixels.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(4);
+                    if let Some(free_bytes) = self.vram_free_bytes
+                        && vram::upload_would_exhaust(texture_bytes, free_bytes)
+                    {
+                        tracing::warn!(
+                            path = %result.key.path.display(),
+                            texture_mib = texture_bytes / (1024 * 1024),
+                            free_mib = free_bytes / (1024 * 1024),
+                            "not enough free VRAM to upload texture"
+                        );
+                        self.vram_failed.insert(
+                            result.key,
+                            VramShortfall {
+                                needed_bytes: texture_bytes,
+                                free_bytes: Some(free_bytes),
+                                upload_failed: false,
+                                at: Instant::now(),
+                            },
+                        );
+                        continue;
+                    }
                     uploaded_bytes = uploaded_bytes
                         .saturating_add(color.pixels.len().saturating_mul(4))
                         .max(1);
+                    self.uploaded_last_frame
+                        .push((result.key.clone(), texture_bytes));
                     let handle = ctx.load_texture(
                         result.key.path.to_string_lossy(),
                         color,
@@ -2618,6 +2776,192 @@ impl GuiApp {
         } else {
             "video repeat disabled".to_owned()
         };
+    }
+
+    /// The file or folder a yank acts on: the browser selection while the
+    /// browser has focus, otherwise the selected media entry.
+    fn yank_target(&self) -> Option<YankTarget> {
+        let (path, kind) = if self.browser_is_focused() {
+            let entry = self.browser_selected_entry()?;
+            let kind = match &entry.kind {
+                BrowserEntryKind::Directory => YankTargetKind::Folder,
+                BrowserEntryKind::Media(MediaKind::Image(_)) => YankTargetKind::Image,
+                BrowserEntryKind::Media(MediaKind::Video(_)) => YankTargetKind::Video,
+                BrowserEntryKind::UnsupportedFile => YankTargetKind::OtherFile,
+            };
+            (entry.path.clone(), kind)
+        } else {
+            if self.browser_selected_is_unsupported() {
+                return None;
+            }
+            let entry = self.state.current_entry()?;
+            let kind = match entry.media_kind {
+                MediaKind::Image(_) => YankTargetKind::Image,
+                MediaKind::Video(_) => YankTargetKind::Video,
+            };
+            (entry.path.clone(), kind)
+        };
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        Some(YankTarget { path, name, kind })
+    }
+
+    /// `y`: copy the selected file's path to the clipboard and yank it.
+    fn yank_path(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.yank_target() else {
+            self.status = "nothing to yank".to_owned();
+            return;
+        };
+        let text = target.path.display().to_string();
+        ctx.copy_text(text.clone());
+        self.status = format!("yanked path: {text}");
+        self.yank = Some(Yank {
+            path: target.path,
+            name: target.name,
+            content: YankContent::Path,
+        });
+    }
+
+    /// `Y`: copy the selected image to the clipboard at full resolution and
+    /// yank it. The decode runs on the clipboard worker.
+    fn yank_content(&mut self) {
+        let Some(target) = self.yank_target() else {
+            self.status = "nothing to yank".to_owned();
+            return;
+        };
+        let what = match target.kind {
+            YankTargetKind::Image => None,
+            YankTargetKind::Video => Some("a video"),
+            YankTargetKind::Folder => Some("a folder"),
+            YankTargetKind::OtherFile => Some("this file"),
+        };
+        if let Some(what) = what {
+            self.status = format!("can't copy the content of {what}; y yanks its path");
+            return;
+        }
+        let signal = Arc::clone(&self.decoder.repaint);
+        let clipboard = self.image_clipboard.get_or_insert_with(|| {
+            ImageClipboard::new(system_image_writer(), move || {
+                let callback = signal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                callback();
+            })
+        });
+        let generation = clipboard.copy(target.path.clone());
+        self.status = format!("copying image: {}…", target.name);
+        self.yank = Some(Yank {
+            path: target.path,
+            name: target.name,
+            content: YankContent::ImageCopying { generation },
+        });
+    }
+
+    /// The folder `p` pastes into: the listed folder while the browser has
+    /// focus, otherwise the selected entry's folder, so a recursive view
+    /// pastes next to the file you are on.
+    fn paste_directory(&self) -> PathBuf {
+        if let Some(browser) = self.state.browser.as_ref()
+            && browser.focus == BrowserPaneFocus::Browser
+        {
+            return browser.listed_directory.clone();
+        }
+        self.state
+            .current_entry()
+            .and_then(|entry| entry.path.parent())
+            .map_or_else(|| self.state.directory.clone(), Path::to_path_buf)
+    }
+
+    /// `p`: copy the yanked file into the current folder, as
+    /// `name-copy.ext`, `name-copy2.ext`, … when its name is taken.
+    fn paste(&mut self) {
+        let Some(yank) = &self.yank else {
+            self.status = "nothing yanked: y or Y yanks the selected file".to_owned();
+            return;
+        };
+        let source = yank.path.clone();
+        self.status = format!("pasting {}…", yank.name);
+        let directory = self.paste_directory();
+        let signal = Arc::clone(&self.decoder.repaint);
+        self.paster
+            .get_or_insert_with(|| {
+                FilePaster::new(move || {
+                    let callback = signal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    callback();
+                })
+            })
+            .paste(source, directory);
+    }
+
+    fn drain_clipboard_results(&mut self) {
+        let copies = self
+            .image_clipboard
+            .as_ref()
+            .map(ImageClipboard::drain)
+            .unwrap_or_default();
+        for copy in copies {
+            self.handle_image_copy_result(copy);
+        }
+        let pastes = self
+            .paster
+            .as_ref()
+            .map(FilePaster::drain)
+            .unwrap_or_default();
+        for paste in pastes {
+            self.handle_paste_result(paste);
+        }
+    }
+
+    fn handle_image_copy_result(&mut self, copy: ImageCopyResult) {
+        // A later yank replaced this one; its result no longer matters.
+        let Some(yank) = self.yank.as_mut().filter(|yank| {
+            yank.content
+                == YankContent::ImageCopying {
+                    generation: copy.generation,
+                }
+        }) else {
+            return;
+        };
+        match copy.result {
+            Ok((width, height)) => {
+                yank.content = YankContent::Image;
+                self.status = format!("yanked image: {} ({width}×{height})", yank.name);
+            }
+            Err(error) => {
+                yank.content = YankContent::ImageFailed;
+                self.status = format!("copy image failed: {error}");
+            }
+        }
+    }
+
+    fn handle_paste_result(&mut self, paste: PasteResult) {
+        let copy = match paste.result {
+            Ok(copy) => copy,
+            Err(error) => {
+                self.status = format!("paste failed: {error}");
+                return;
+            }
+        };
+        let name = copy
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        self.status = if paste.source.parent() == Some(paste.directory.as_path()) {
+            format!("pasted {name}")
+        } else {
+            format!("pasted {name} into {}", paste.directory.display())
+        };
+        // Live watching shows the copy; without it, refresh the views now.
+        if self.watcher.is_none() || self.watcher_error.is_some() {
+            self.request_live_media_refresh();
+            self.request_live_browser_refresh();
+        }
     }
 
     fn set_current_index(&mut self, index: usize) {
@@ -3245,9 +3589,7 @@ impl GuiApp {
         if self.state.confirm_delete && !self.media_actions_blocked() {
             ctx.input(|i| {
                 if i.key_pressed(Key::Y) {
-                    if y_key_action(true) == YKeyAction::ConfirmDelete {
-                        self.confirm_delete();
-                    }
+                    self.confirm_delete();
                 } else if i.key_pressed(Key::N) || i.key_pressed(Key::Escape) {
                     self.state.confirm_delete = false;
                     self.status = "delete cancelled".to_owned();
@@ -3265,6 +3607,7 @@ impl GuiApp {
         // them while ctx.input() holds the context lock silently drops them.
         let mut close = false;
         let mut toggle_fullscreen = false;
+        let mut clipboard_key = None;
 
         ctx.input(|i| {
             if i.modifiers.ctrl && i.modifiers.alt {
@@ -3348,19 +3691,30 @@ impl GuiApp {
             if i.key_pressed(Key::O) && !i.modifiers.ctrl {
                 self.seek_current_video(VideoSeekDirection::Forward, i.time);
             }
-            if i.key_pressed(Key::Y) && y_key_action(false) == YKeyAction::ShowProgress {
+            if i.key_pressed(Key::S) && !i.modifiers.ctrl {
                 self.show_video_progress_overlay(i.time);
+            }
+            if i.key_pressed(Key::Y) && !i.modifiers.ctrl {
+                clipboard_key = Some(if i.modifiers.shift {
+                    ClipboardKey::YankContent
+                } else {
+                    ClipboardKey::YankPath
+                });
+            }
+            if i.key_pressed(Key::P) && !i.modifiers.ctrl && !i.modifiers.shift {
+                clipboard_key = Some(ClipboardKey::Paste);
             }
 
             // Global toggles.
             if i.key_pressed(Key::F) {
                 toggle_fullscreen = true;
             }
-            if i.key_pressed(Key::A) {
-                self.toggle_auto_next();
-            }
-            if i.key_pressed(Key::P) {
-                self.toggle_repeat_video();
+            if i.key_pressed(Key::A) && !i.modifiers.ctrl {
+                if i.modifiers.shift {
+                    self.toggle_repeat_video();
+                } else {
+                    self.toggle_auto_next();
+                }
             }
             if i.key_pressed(Key::Questionmark) {
                 self.state.show_help_overlay = !self.state.show_help_overlay;
@@ -3539,6 +3893,12 @@ impl GuiApp {
             }
         });
 
+        match clipboard_key {
+            Some(ClipboardKey::YankPath) => self.yank_path(ctx),
+            Some(ClipboardKey::YankContent) => self.yank_content(),
+            Some(ClipboardKey::Paste) => self.paste(),
+            None => {}
+        }
         if let Some(mode) = self.pending_sort.take() {
             self.resort(mode);
         }
@@ -3755,6 +4115,10 @@ impl GuiApp {
                     egui::Color32::WHITE,
                 );
             self.draw_video_progress_overlay(ui, image_rect.intersect(container_rect), progress);
+        } else if let Some(shortfall) = self.vram_failed.get(&key) {
+            ui.centered_and_justified(|ui| {
+                ui.label(vram_shortfall_message(&name, shortfall));
+            });
         } else if let Some(error) = self.failed.get(&key) {
             ui.centered_and_justified(|ui| {
                 ui.label(format!("Failed to decode {name}\n{error}"));
@@ -4079,7 +4443,7 @@ home / end      first / last
 g               toggle grid
 space           play / pause videos
 u / o           rewind / fast-forward active video 10%
-y               show video progress
+s               show video progress
 d               toggle delete queue, then select next media file
 u               unqueue current when no video is active
 shift+D         show delete queue
@@ -4088,7 +4452,10 @@ z               cycle actual / actual max window / fit
 f               toggle fullscreen window
 m               mute / unmute video audio
 a               toggle auto-next video advance
-p               toggle sticky video repeat
+shift+A         toggle sticky video repeat
+y               yank: copy path of selected file / folder
+shift+Y         yank: copy image content
+p               paste yanked file into this folder (name-copy)
 b               show / hide media badges
 t / n           cycle right-pane time / name sort
 r               toggle recursive scan
@@ -4098,12 +4465,88 @@ i               info overlay
 q / esc         quit / close";
 
 impl eframe::App for GuiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(gl) = frame.gl() {
+            let now = Instant::now();
+            let reading = self.vram.sample(gl, now);
+            // egui uploads textures while painting, after this method returns,
+            // so a rejected upload shows up as an error flag one frame later.
+            let upload_failed =
+                !self.uploaded_last_frame.is_empty() && vram::take_out_of_memory(gl);
+            if let Some(reading) = reading {
+                self.observe_vram(reading);
+            }
+            if upload_failed {
+                self.texture_uploads_failed(now);
+            }
+            self.retry_vram_failures(now);
+        }
         self.update_impl(ctx);
+        if !self.vram_failed.is_empty() {
+            // Keep reading free VRAM while something waits for it.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
     }
 }
 
 impl GuiApp {
+    fn observe_vram(&mut self, reading: VramReading) {
+        self.vram_free_bytes = Some(reading.free_bytes);
+        if let Some(change) = reading.change {
+            self.set_vram_pressure(change);
+        }
+    }
+
+    /// Forget shortfalls whose retry is due, so the next frame requests them
+    /// again. Without a VRAM query, only the retry delay paces this.
+    fn retry_vram_failures(&mut self, now: Instant) {
+        let free_bytes = self.vram_free_bytes;
+        self.vram_failed
+            .retain(|_, shortfall| !shortfall.retry_due(free_bytes, now));
+    }
+
+    /// The driver ran out of memory uploading last frame's textures, which
+    /// then show as black. Which one failed is unknown, so all of them are
+    /// replaced by an explanation and retried once VRAM is free.
+    fn texture_uploads_failed(&mut self, now: Instant) {
+        tracing::warn!(
+            textures = self.uploaded_last_frame.len(),
+            free_mib = self.vram_free_bytes.map(|bytes| bytes / (1024 * 1024)),
+            "the GPU ran out of memory uploading textures"
+        );
+        for (key, bytes) in std::mem::take(&mut self.uploaded_last_frame) {
+            match key.variant {
+                Variant::Thumb => self.thumbs.remove(&key),
+                _ => self.previews.remove(&key),
+            }
+            self.vram_failed.insert(
+                key,
+                VramShortfall {
+                    needed_bytes: bytes,
+                    free_bytes: self.vram_free_bytes,
+                    upload_failed: true,
+                    at: now,
+                },
+            );
+        }
+    }
+
+    /// Give back cached textures while free VRAM is low, and restore normal
+    /// caching once it recovers. Dropped handles are freed by the next paint.
+    fn set_vram_pressure(&mut self, change: PressureChange) {
+        let free_mib = change.free_bytes / (1024 * 1024);
+        self.vram_pressure = change.pressured;
+        if change.pressured {
+            tracing::warn!(free_mib, "free VRAM is low; releasing cached textures");
+            self.previews.set_max_bytes(0);
+            self.thumbs.set_max_bytes(THUMB_CACHE_PRESSURE_BYTES);
+        } else {
+            tracing::info!(free_mib, "free VRAM recovered; resuming texture caching");
+            self.previews.restore_default_budget();
+            self.thumbs.restore_default_budget();
+        }
+    }
+
     /// The whole per-frame flow, separated from `eframe::App` so tests can
     /// drive full frames through `egui::Context::run`.
     fn update_impl(&mut self, ctx: &egui::Context) {
@@ -4158,6 +4601,8 @@ impl GuiApp {
         self.drain_metadata_results();
         self.ensure_info_metadata();
         profile.mark("metadata");
+        self.drain_clipboard_results();
+        profile.mark("clipboard");
         self.drain_results(ctx);
         profile.mark("texture-uploads");
         self.drain_video_events(ctx);
@@ -4206,11 +4651,16 @@ impl GuiApp {
             if self.auto_next { "on" } else { "off" },
             self.read_status().as_deref().unwrap_or(&self.status),
         );
+        let yank = self.yank.as_ref().map(Yank::status_label);
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.monospace(APP_IDENTITY);
                 ui.separator();
+                if let Some(yank) = yank {
+                    ui.label(egui::RichText::new(yank).strong());
+                    ui.separator();
+                }
                 ui.label(status);
             });
         });
@@ -4620,12 +5070,6 @@ enum UKeyAction {
     Unqueue,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum YKeyAction {
-    ConfirmDelete,
-    ShowProgress,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct VideoProgress {
     position: Duration,
@@ -4638,14 +5082,6 @@ fn contextual_u_key_action(active_current_video_can_seek: bool) -> UKeyAction {
         UKeyAction::SeekBackward
     } else {
         UKeyAction::Unqueue
-    }
-}
-
-fn y_key_action(confirm_delete: bool) -> YKeyAction {
-    if confirm_delete {
-        YKeyAction::ConfirmDelete
-    } else {
-        YKeyAction::ShowProgress
     }
 }
 
@@ -5613,6 +6049,215 @@ mod tests {
         app.decoder.job_tx = job_tx;
         app.decoder.result_rx = result_rx;
         (job_rx, result_tx)
+    }
+
+    #[test]
+    fn texture_cache_budget_shrinks_to_the_most_recent_texture_and_restores() {
+        let ctx = egui::Context::default();
+        let mut cache = TextureCache::new(8, 1024);
+        let key = |name: &str| TexKey {
+            path: PathBuf::from(name),
+            variant: Variant::Fit,
+            media_kind: MediaKind::Image(ImageKind::Png),
+            file_len: 0,
+            modified: None,
+            generation: 0,
+        };
+        let texture = |name: &str| {
+            ctx.load_texture(
+                name,
+                egui::ColorImage::new([2, 2], egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            )
+        };
+        for name in ["a.png", "b.png", "c.png"] {
+            cache.put(key(name), texture(name));
+        }
+        cache.get(&key("a.png"));
+
+        cache.set_max_bytes(0);
+
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.resident_bytes, 16);
+        assert!(cache.contains(&key("a.png")), "the shown texture stays");
+
+        cache.restore_default_budget();
+        for name in ["b.png", "c.png"] {
+            cache.put(key(name), texture(name));
+        }
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.max_bytes, 1024);
+    }
+
+    #[test]
+    fn low_vram_keeps_only_the_shown_preview_and_stops_prefetch() {
+        let temp = tempdir().unwrap();
+        let entries = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                media_entry(
+                    temp.path().join(name),
+                    MediaKind::Image(ImageKind::Jpeg),
+                    index,
+                )
+            })
+            .collect();
+        let mut app = GuiApp::new(
+            app_state(entries, 2),
+            None,
+            true,
+            false,
+            temp.path().to_path_buf(),
+        );
+        app.state.zoom_mode = ZoomMode::Fit;
+        let (jobs, results) = controlled_decode_queue(&mut app);
+        let ctx = egui::Context::default();
+        let key_at = |app: &GuiApp, index: usize| {
+            TexKey::for_entry(
+                &app.state.entries[index],
+                Variant::Fit,
+                app.decode_generation,
+            )
+        };
+        let result = |app: &GuiApp, index: usize| DecodeResult {
+            key: key_at(app, index),
+            index,
+            work_epoch: app.decoder.work_epoch.load(Ordering::Acquire),
+            image: Ok(egui::ColorImage::new([1, 1], egui::Color32::WHITE)),
+            _memory_permit: None,
+        };
+
+        // A neighbour finished before VRAM ran low and is still cached.
+        results.send(result(&app, 1)).unwrap();
+        frame_output(&mut app, &ctx, true, 0.0);
+        assert!(app.previews.contains(&key_at(&app, 1)));
+        while jobs.try_recv().is_ok() {}
+        app.inflight.clear();
+
+        app.set_vram_pressure(PressureChange {
+            pressured: true,
+            free_bytes: 100 * 1024 * 1024,
+        });
+        frame_output(&mut app, &ctx, true, 1.0);
+
+        let requested: Vec<_> = jobs.try_iter().map(|job| job.index).collect();
+        assert_eq!(requested, vec![2], "only the shown preview is decoded");
+
+        // A late prefetch is dropped rather than evicting the shown preview.
+        results.send(result(&app, 2)).unwrap();
+        results.send(result(&app, 3)).unwrap();
+        frame_output(&mut app, &ctx, true, 2.0);
+        assert_eq!(app.previews.entries.len(), 1);
+        assert!(app.previews.contains(&key_at(&app, 2)));
+
+        app.set_vram_pressure(PressureChange {
+            pressured: false,
+            free_bytes: 4 * 1024 * 1024 * 1024,
+        });
+        frame_output(&mut app, &ctx, true, 3.0);
+        assert!(
+            jobs.try_iter().any(|job| job.index != 2),
+            "prefetch resumes once VRAM recovers"
+        );
+    }
+
+    fn vram_test_app(temp: &Path) -> (GuiApp, Receiver<DecodeRequest>, Sender<DecodeResult>) {
+        let entries = ["a.jpg", "b.jpg"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                media_entry(temp.join(name), MediaKind::Image(ImageKind::Jpeg), index)
+            })
+            .collect();
+        let mut app = GuiApp::new(app_state(entries, 0), None, true, false, temp.to_path_buf());
+        app.state.zoom_mode = ZoomMode::Fit;
+        let (jobs, results) = controlled_decode_queue(&mut app);
+        (app, jobs, results)
+    }
+
+    fn fit_result(app: &GuiApp, index: usize, side: usize) -> DecodeResult {
+        DecodeResult {
+            key: TexKey::for_entry(
+                &app.state.entries[index],
+                Variant::Fit,
+                app.decode_generation,
+            ),
+            index,
+            work_epoch: app.decoder.work_epoch.load(Ordering::Acquire),
+            image: Ok(egui::ColorImage::new([side, side], egui::Color32::WHITE)),
+            _memory_permit: None,
+        }
+    }
+
+    #[test]
+    fn a_texture_without_room_in_vram_is_explained_and_retried() {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempdir().unwrap();
+        let (mut app, jobs, results) = vram_test_app(temp.path());
+        let ctx = egui::Context::default();
+        // The first frame uploads egui's font atlas.
+        frame_output(&mut app, &ctx, true, 0.0);
+        app.observe_vram(VramReading {
+            free_bytes: 64 * MIB,
+            change: None,
+        });
+
+        // 4096² RGBA is 64 MiB, more than fits beside the window's buffers.
+        let result = fit_result(&app, 0, 4096);
+        let key = result.key.clone();
+        results.send(result).unwrap();
+        let output = frame_output(&mut app, &ctx, true, 0.5);
+
+        assert!(output.textures_delta.set.is_empty(), "nothing is uploaded");
+        assert!(!app.previews.contains(&key));
+        let shortfall = app.vram_failed[&key];
+        assert_eq!(shortfall.needed_bytes, 64 * MIB);
+        assert!(vram_shortfall_message("a.jpg", &shortfall).starts_with(
+            "Not enough free video memory to show a.jpg\nIt needs 64 MiB; 64 MiB is free."
+        ));
+
+        // The shortfall stops the image from being decoded again ...
+        while jobs.try_recv().is_ok() {}
+        app.inflight.clear();
+        frame_output(&mut app, &ctx, true, 1.0);
+        assert!(jobs.try_iter().all(|job| job.key != key));
+
+        // ... until memory is free and the retry delay has passed.
+        app.observe_vram(VramReading {
+            free_bytes: 4 * 1024 * MIB,
+            change: None,
+        });
+        app.retry_vram_failures(shortfall.at);
+        assert!(app.vram_failed.contains_key(&key));
+        app.retry_vram_failures(shortfall.at + vram::RETRY_DELAY);
+        assert!(app.vram_failed.is_empty());
+        frame_output(&mut app, &ctx, true, 2.0);
+        assert!(jobs.try_iter().any(|job| job.key == key));
+    }
+
+    #[test]
+    fn textures_the_driver_rejected_are_replaced_by_an_explanation() {
+        let temp = tempdir().unwrap();
+        let (mut app, _jobs, results) = vram_test_app(temp.path());
+        let ctx = egui::Context::default();
+        let result = fit_result(&app, 0, 8);
+        let key = result.key.clone();
+        results.send(result).unwrap();
+        frame_output(&mut app, &ctx, true, 0.0);
+        assert!(app.previews.contains(&key));
+        assert_eq!(app.uploaded_last_frame, vec![(key.clone(), 8 * 8 * 4)]);
+
+        app.texture_uploads_failed(Instant::now());
+
+        assert!(!app.previews.contains(&key), "the black texture is dropped");
+        assert!(app.uploaded_last_frame.is_empty());
+        let shortfall = app.vram_failed[&key];
+        assert!(shortfall.upload_failed);
+        assert!(
+            vram_shortfall_message("a.jpg", &shortfall)
+                .contains("The GPU ran out of memory while uploading it")
+        );
     }
 
     fn repaint_delay(output: &egui::FullOutput) -> Duration {
@@ -7469,13 +8114,32 @@ mod tests {
     }
 
     fn key_press(key: egui::Key) -> egui::Event {
+        key_press_with(key, egui::Modifiers::NONE)
+    }
+
+    fn key_press_with(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key {
             key,
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         }
+    }
+
+    /// Press `key` with shift held. egui reads held modifiers from the
+    /// frame's input, not from the key event.
+    fn run_frame_shifted(app: &mut GuiApp, ctx: &egui::Context, key: egui::Key) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            modifiers: egui::Modifiers::SHIFT,
+            events: vec![key_press_with(key, egui::Modifiers::SHIFT)],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| app.update_impl(ctx));
     }
 
     #[test]
@@ -8613,12 +9277,6 @@ mod tests {
     }
 
     #[test]
-    fn y_confirms_delete_only_inside_confirmation_modal() {
-        assert_eq!(y_key_action(true), YKeyAction::ConfirmDelete);
-        assert_eq!(y_key_action(false), YKeyAction::ShowProgress);
-    }
-
-    #[test]
     fn video_progress_fraction_clamps_and_requires_duration() {
         let duration = Duration::from_secs(100);
 
@@ -8719,7 +9377,7 @@ mod tests {
     }
 
     #[test]
-    fn p_toggles_video_repeat_and_selection_keeps_it_sticky() {
+    fn shift_a_toggles_video_repeat_and_selection_keeps_it_sticky() {
         let entries = vec![
             media_entry(
                 PathBuf::from("/tmp/media/first.mp4"),
@@ -8736,14 +9394,248 @@ mod tests {
         let mut app = GuiApp::new(state, None, true, false, PathBuf::from("/tmp/media"));
         let ctx = egui::Context::default();
 
-        run_frame(&mut app, &ctx, vec![key_press(egui::Key::P)]);
+        run_frame_shifted(&mut app, &ctx, egui::Key::A);
         assert!(app.repeat_video);
+        assert!(!app.auto_next, "shift+A must not also toggle auto-next");
 
         app.set_current_index(1);
         assert!(app.repeat_video);
 
-        run_frame(&mut app, &ctx, vec![key_press(egui::Key::P)]);
+        run_frame_shifted(&mut app, &ctx, egui::Key::A);
         assert!(!app.repeat_video);
+
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::A)]);
+        assert!(app.auto_next);
+        assert!(!app.repeat_video, "a must not also toggle repeat");
+    }
+
+    fn folder_app(folder: &Path) -> (GuiApp, egui::Context) {
+        let mut app = launch(&[folder.as_os_str()]).unwrap();
+        app.start_launch_load();
+        finish_reads(&mut app);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, Vec::new());
+        (app, ctx)
+    }
+
+    /// Run frames until `done` holds, failing after a few seconds.
+    fn run_frames_until(
+        app: &mut GuiApp,
+        ctx: &egui::Context,
+        what: &str,
+        mut done: impl FnMut(&GuiApp) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done(app) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}; status: {}",
+                app.status
+            );
+            run_frame(app, ctx, Vec::new());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn y_copies_the_selected_path_and_shows_the_yank() {
+        let temp = tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        touch(&folder.join("a.jpg"));
+        let (mut app, ctx) = folder_app(&folder);
+
+        let output = ctx.run(
+            egui::RawInput {
+                events: vec![key_press(egui::Key::Y)],
+                ..Default::default()
+            },
+            |ctx| app.update_impl(ctx),
+        );
+
+        let path = folder.join("a.jpg");
+        assert!(
+            output
+                .platform_output
+                .commands
+                .contains(&egui::OutputCommand::CopyText(path.display().to_string())),
+            "y should copy the path: {:?}",
+            output.platform_output.commands
+        );
+        let yank = app.yank.as_ref().expect("y yanks the file");
+        assert_eq!(yank.path, path);
+        assert_eq!(yank.content, YankContent::Path);
+        assert_eq!(yank.status_label(), "yank: a.jpg (path)");
+        assert!(!app.state.show_help_overlay);
+    }
+
+    #[test]
+    fn y_in_the_browser_yanks_the_selected_folder() {
+        let temp = tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        fs::create_dir(folder.join("sub")).unwrap();
+        touch(&folder.join("a.jpg"));
+        let (mut app, ctx) = folder_app(&folder);
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::E)]);
+        finish_reads(&mut app);
+        run_frame(&mut app, &ctx, Vec::new());
+        assert!(app.browser_is_focused());
+        let selected = app.browser_selected_entry_cloned().unwrap();
+
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::Y)]);
+
+        assert_eq!(
+            app.yank.as_ref().map(|yank| &yank.path),
+            Some(&selected.path)
+        );
+    }
+
+    #[test]
+    fn shift_y_copies_the_image_and_p_pastes_a_numbered_copy() {
+        let temp = tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([9, 8, 7, 255]))
+            .save(folder.join("shot.png"))
+            .unwrap();
+        let (mut app, ctx) = folder_app(&folder);
+        let (written_tx, written) = flume::unbounded();
+        app.image_clipboard = Some(ImageClipboard::new(
+            Box::new(move |image| {
+                written_tx.send(image.dimensions()).unwrap();
+                Ok(())
+            }),
+            || {},
+        ));
+
+        run_frame_shifted(&mut app, &ctx, egui::Key::Y);
+        assert!(matches!(
+            app.yank.as_ref().map(|yank| yank.content),
+            Some(YankContent::ImageCopying { .. })
+        ));
+        run_frames_until(&mut app, &ctx, "image was not copied", |app| {
+            app.yank
+                .as_ref()
+                .is_some_and(|yank| yank.content == YankContent::Image)
+        });
+        assert_eq!(written.try_recv(), Ok((40, 30)));
+        assert_eq!(app.status, "yanked image: shot.png (40×30)");
+        assert_eq!(
+            app.yank.as_ref().unwrap().status_label(),
+            "yank: shot.png (image)"
+        );
+
+        for expected in ["shot-copy.png", "shot-copy2.png"] {
+            run_frame(&mut app, &ctx, vec![key_press(egui::Key::P)]);
+            run_frames_until(&mut app, &ctx, "paste did not finish", |app| {
+                app.status == format!("pasted {expected}")
+            });
+            assert_eq!(
+                fs::read(folder.join(expected)).unwrap(),
+                fs::read(folder.join("shot.png")).unwrap()
+            );
+        }
+        assert!(
+            app.yank.is_some(),
+            "pasting keeps the yank for another paste"
+        );
+        assert!(!app.repeat_video, "p no longer toggles video repeat");
+    }
+
+    #[test]
+    fn a_failed_image_copy_keeps_the_file_pasteable() {
+        let temp = tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        touch(&folder.join("broken.png"));
+        let (mut app, ctx) = folder_app(&folder);
+        app.image_clipboard = Some(ImageClipboard::new(
+            Box::new(|_| panic!("an undecodable image is never written")),
+            || {},
+        ));
+
+        run_frame_shifted(&mut app, &ctx, egui::Key::Y);
+        run_frames_until(&mut app, &ctx, "copy did not fail", |app| {
+            app.yank
+                .as_ref()
+                .is_some_and(|yank| yank.content == YankContent::ImageFailed)
+        });
+        assert!(
+            app.status.starts_with("copy image failed:"),
+            "{}",
+            app.status
+        );
+
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::P)]);
+        run_frames_until(&mut app, &ctx, "paste did not finish", |app| {
+            app.status == "pasted broken-copy.png"
+        });
+    }
+
+    #[test]
+    fn shift_y_on_a_video_leaves_the_yank_alone() {
+        let temp = tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        touch(&folder.join("clip.mp4"));
+        let (mut app, ctx) = folder_app(&folder);
+
+        run_frame_shifted(&mut app, &ctx, egui::Key::Y);
+
+        assert!(app.yank.is_none());
+        assert_eq!(
+            app.status,
+            "can't copy the content of a video; y yanks its path"
+        );
+        assert!(app.image_clipboard.is_none(), "no clipboard is opened");
+    }
+
+    #[test]
+    fn p_without_a_yank_says_so() {
+        let temp = tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        touch(&folder.join("a.jpg"));
+        let (mut app, ctx) = folder_app(&folder);
+
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::P)]);
+
+        assert_eq!(app.status, "nothing yanked: y or Y yanks the selected file");
+        assert!(app.paster.is_none());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn p_pastes_next_to_the_selected_file_in_a_recursive_view() {
+        let temp = tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        let sub = folder.join("sub");
+        fs::create_dir(&sub).unwrap();
+        touch(&folder.join("a.jpg"));
+        touch(&sub.join("b.jpg"));
+        let mut app = launch(&[std::ffi::OsStr::new("--recursive"), folder.as_os_str()]).unwrap();
+        app.start_launch_load();
+        finish_reads(&mut app);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, Vec::new());
+        let a = app
+            .state
+            .entries
+            .iter()
+            .position(|entry| entry.path == folder.join("a.jpg"))
+            .unwrap();
+        let b = app
+            .state
+            .entries
+            .iter()
+            .position(|entry| entry.path == sub.join("b.jpg"))
+            .unwrap();
+
+        app.set_current_index(a);
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::Y)]);
+        app.set_current_index(b);
+        run_frame(&mut app, &ctx, vec![key_press(egui::Key::P)]);
+        run_frames_until(&mut app, &ctx, "paste did not finish", |app| {
+            app.status.starts_with("pasted a.jpg into ")
+        });
+
+        assert!(sub.join("a.jpg").is_file());
+        assert!(!folder.join("a-copy.jpg").exists());
     }
 
     #[test]

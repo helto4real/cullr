@@ -149,7 +149,7 @@ Multiple explicit files still open as the focused grid review set.
 | `home` / `end` | Jump to the first or last file. |
 | `space` | Play or pause the current video. |
 | `u` / `o` | Rewind or fast-forward the active video by 10%. |
-| `y` | Briefly show the active video progress overlay. |
+| `s` | Briefly show the active video progress overlay. |
 | `d` | Toggle the current file in the delete queue, then select the next media file. |
 | `u` | Remove the current file from the delete queue when no video is active. |
 | `shift+D` | Show the delete queue grid. |
@@ -159,7 +159,10 @@ Multiple explicit files still open as the focused grid review set.
 | `f` | Toggle fullscreen window mode. |
 | `m` | Mute or unmute video audio. Videos start muted. |
 | `a` | Toggle automatically advancing to the next video when playback ends. |
-| `p` | Toggle sticky repeat mode for the current and subsequently selected videos. |
+| `shift+A` | Toggle sticky repeat mode for the current and subsequently selected videos. |
+| `y` | Yank the selected file, or the selected browser folder, and copy its path to the clipboard. |
+| `shift+Y` | Yank the selected image and copy the image itself to the clipboard. |
+| `p` | Paste a copy of the yanked file into the current folder. |
 | `b` | Show or hide gallery media-type badges. |
 | `t` | Cycle time sorting in the focused pane. |
 | `n` | Cycle name sorting in the focused pane. |
@@ -168,6 +171,22 @@ Multiple explicit files still open as the focused grid review set.
 | `i` | Toggle the info overlay. |
 | `?` | Toggle help. |
 | `q` / `esc` | Quit, close overlays, or leave grid mode depending on context. |
+
+## Copy and Paste
+
+`y` yanks the selected file and puts its full path on the clipboard. With
+the browser focused it yanks the browser selection, so a folder path can be
+copied too. `shift+Y` yanks an image and puts the image itself on the
+clipboard at full resolution, ready to paste into an image editor or a chat.
+The decode runs in the background, so a large image takes a moment; videos
+have no content to copy. The status bar shows what is yanked and whether
+the path or the image is on the clipboard.
+
+`p` pastes a copy of the yanked file into the current folder: the folder of
+the selected file, or the listed folder while the browser has focus. The
+copy keeps the original name when it is free and is otherwise named
+`name-copy.ext`, then `name-copy2.ext`, and so on. An existing file is never
+overwritten. The copy appears through live updates.
 
 ## Supported Formats
 

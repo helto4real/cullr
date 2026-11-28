@@ -20,6 +20,9 @@ image = { version = "0.25", default-features = true }
 # libjpeg-turbo bindings: SIMD + scaled (1/8..1/1) decode for fast JPEG previews.
 turbojpeg = "1"
 ffmpeg-next = { version = "8.1.0", default-features = true }
+# Image clipboard writes run on a worker thread, with Wayland data-control
+# support so copied images reach native Wayland apps.
+arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
 rodio = { version = "0.22.2", default-features = false, features = ["playback"] }
 
 flume = "0.11"
@@ -49,6 +52,10 @@ tempfile = "3"
 # Keep the published versions locked while carrying the minimal compatibility
 # patch locally until upstream ships equivalent support.
 [patch.crates-io]
+# eframe 0.31.1 quits when a buffer swap fails, which EGL reports as
+# EGL_BAD_ALLOC whenever another process (e.g. image generation) fills VRAM.
+# The local patch drops that frame and retries; see vendor/README.md.
+eframe = { path = "vendor/eframe-0.31.1" }
 ffmpeg-next = { path = "vendor/ffmpeg-next-8.1.0" }
 ffmpeg-sys-next = { path = "vendor/ffmpeg-sys-next-8.1.0" }
 
