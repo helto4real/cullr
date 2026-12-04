@@ -96,7 +96,8 @@ fn init_filter() {
     filter::register_all();
 }
 
-#[cfg(not(feature = "filter"))]
+// cullr patch: not defined where `init` no longer calls it.
+#[cfg(all(not(feature = "filter"), not(feature = "ffmpeg_5_0")))]
 fn init_filter() {}
 
 #[cfg_attr(

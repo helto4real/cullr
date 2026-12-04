@@ -86,6 +86,9 @@ pub enum Type {
     IAMF_RECON_GAIN_INFO_PARAM,
     #[cfg(feature = "ffmpeg_9_0")]
     RAW_COLOR_PARAMS,
+
+    /// cullr patch: a value this crate does not name.
+    Unknown(AVFrameSideDataType),
 }
 
 impl Type {
@@ -176,6 +179,10 @@ impl From<AVFrameSideDataType> for Type {
             AV_FRAME_DATA_IAMF_RECON_GAIN_INFO_PARAM => Type::IAMF_RECON_GAIN_INFO_PARAM,
             #[cfg(feature = "ffmpeg_9_0")]
             AV_FRAME_DATA_RAW_COLOR_PARAMS => Type::RAW_COLOR_PARAMS,
+
+            // cullr patch: values a newer FFmpeg adds.
+            #[allow(unreachable_patterns)]
+            other => Type::Unknown(other),
         }
     }
 }
@@ -259,6 +266,8 @@ impl From<Type> for AVFrameSideDataType {
             Type::IAMF_RECON_GAIN_INFO_PARAM => AV_FRAME_DATA_IAMF_RECON_GAIN_INFO_PARAM,
             #[cfg(feature = "ffmpeg_9_0")]
             Type::RAW_COLOR_PARAMS => AV_FRAME_DATA_RAW_COLOR_PARAMS,
+
+            Type::Unknown(value) => value,
         }
     }
 }

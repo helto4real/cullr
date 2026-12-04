@@ -81,6 +81,9 @@ pub enum Type {
     DYNAMIC_HDR_SMPTE_2094_APP5,
     #[cfg(feature = "ffmpeg_9_0")]
     HEVC_CONF,
+
+    /// cullr patch: a value this crate does not name.
+    Unknown(AVPacketSideDataType),
 }
 
 impl From<AVPacketSideDataType> for Type {
@@ -160,6 +163,10 @@ impl From<AVPacketSideDataType> for Type {
             AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5 => Type::DYNAMIC_HDR_SMPTE_2094_APP5,
             #[cfg(feature = "ffmpeg_9_0")]
             AV_PKT_DATA_HEVC_CONF => Type::HEVC_CONF,
+
+            // cullr patch: values a newer FFmpeg adds.
+            #[allow(unreachable_patterns)]
+            other => Type::Unknown(other),
         }
     }
 }
@@ -241,6 +248,8 @@ impl From<Type> for AVPacketSideDataType {
             Type::DYNAMIC_HDR_SMPTE_2094_APP5 => AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5,
             #[cfg(feature = "ffmpeg_9_0")]
             Type::HEVC_CONF => AV_PKT_DATA_HEVC_CONF,
+
+            Type::Unknown(value) => value,
         }
     }
 }

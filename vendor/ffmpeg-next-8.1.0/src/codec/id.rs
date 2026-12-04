@@ -1447,6 +1447,10 @@ impl From<AVCodecID> for Id {
             AV_CODEC_ID_WEBP_ANIM => Id::WEBP_ANIM,
             #[cfg(feature = "ffmpeg_9_0")]
             AV_CODEC_ID_APPLE_APAC => Id::APPLE_APAC,
+
+            // cullr patch: values a newer FFmpeg adds.
+            #[allow(unreachable_patterns)]
+            _ => Id::None,
         }
     }
 }

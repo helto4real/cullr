@@ -86,6 +86,10 @@ impl From<AVSampleFormat> for Sample {
             AV_SAMPLE_FMT_DBLP => Sample::F64(Type::Planar),
 
             AV_SAMPLE_FMT_NB => Sample::None,
+
+            // cullr patch: values a newer FFmpeg adds.
+            #[allow(unreachable_patterns)]
+            _ => Sample::None,
         }
     }
 }

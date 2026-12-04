@@ -11,8 +11,14 @@ The local changes:
 - detect FFmpeg 9 from libavcodec 63;
 - use `avcodec_get_supported_config()` after the legacy `AVCodec` fields were
   removed;
-- account for codec IDs removed or added in FFmpeg 9; and
-- account for frame and packet side-data variants added in FFmpeg 9.
+- account for codec IDs removed or added in FFmpeg 9;
+- account for frame and packet side-data variants added in FFmpeg 9; and
+- add a catch-all arm, marked `cullr patch`, to each conversion from an FFmpeg
+  enum that gains values in minor releases (`AVCodecID`, `AVPixelFormat`,
+  `AVSampleFormat`, and the packet and frame side-data types), so that a system
+  FFmpeg upgrade (9.1 did) does not stop the build. An unnamed codec, pixel or
+  sample format converts to `None`; an unnamed side-data type is kept as
+  `Type::Unknown(raw)`. An unused `init_filter` stub is no longer defined.
 
 `Cargo.toml` overrides only these two crate versions through
 `[patch.crates-io]`. Remove the override and this directory once an upstream

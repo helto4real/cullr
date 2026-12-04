@@ -9471,8 +9471,10 @@ mod tests {
     #[test]
     fn y_in_the_browser_yanks_the_selected_folder() {
         let temp = tempdir().unwrap();
-        let folder = temp.path().canonicalize().unwrap();
-        fs::create_dir(folder.join("sub")).unwrap();
+        // The browser lists the folder's parent and selects the folder there, so
+        // both are the test's own: the temporary directory's name is hidden.
+        let folder = temp.path().canonicalize().unwrap().join("media");
+        fs::create_dir_all(folder.join("sub")).unwrap();
         touch(&folder.join("a.jpg"));
         let (mut app, ctx) = folder_app(&folder);
         run_frame(&mut app, &ctx, vec![key_press(egui::Key::E)]);
@@ -9480,6 +9482,7 @@ mod tests {
         run_frame(&mut app, &ctx, Vec::new());
         assert!(app.browser_is_focused());
         let selected = app.browser_selected_entry_cloned().unwrap();
+        assert_eq!(selected.path, folder);
 
         run_frame(&mut app, &ctx, vec![key_press(egui::Key::Y)]);
 
