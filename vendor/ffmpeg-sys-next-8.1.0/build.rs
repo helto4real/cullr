@@ -1459,6 +1459,11 @@ fn main() {
         // https://github.com/rust-lang/rust-bindgen/issues/550
         .blocklist_type("max_align_t")
         .blocklist_function("_.*")
+        // cullr patch: string.h comes in with the FFmpeg headers. Its functions
+        // are not FFmpeg's, nothing calls them through this crate, and their
+        // generated declarations differ from the ones Rust's standard library
+        // expects, which newer compilers warn about.
+        .blocklist_function("memcpy|memmove|memset|memcmp|bcmp|strlen")
         // Blocklist functions with u128 in signature.
         // https://github.com/zmwangx/rust-ffmpeg-sys/issues/1
         // https://github.com/rust-lang/rust-bindgen/issues/1549

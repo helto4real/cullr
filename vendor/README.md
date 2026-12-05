@@ -12,7 +12,10 @@ The local changes:
 - use `avcodec_get_supported_config()` after the legacy `AVCodec` fields were
   removed;
 - account for codec IDs removed or added in FFmpeg 9;
-- account for frame and packet side-data variants added in FFmpeg 9; and
+- account for frame and packet side-data variants added in FFmpeg 9;
+- leave the C string functions (`memcpy` and the like) that the FFmpeg headers
+  pull in out of the bindings, marked `cullr patch`, since Rust 1.98 warns about
+  their generated declarations; and
 - add a catch-all arm, marked `cullr patch`, to each conversion from an FFmpeg
   enum that gains values in minor releases (`AVCodecID`, `AVPixelFormat`,
   `AVSampleFormat`, and the packet and frame side-data types), so that a system
