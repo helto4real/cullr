@@ -8060,12 +8060,13 @@ mod tests {
     #[test]
     fn blocked_read_keeps_ui_responsive_and_old_media_actions_disabled() {
         let temp = tempdir().unwrap();
-        let old = temp.path().join("old.jpg");
+        let root = temp.path().canonicalize().unwrap();
+        let old = root.join("old.jpg");
         touch(&old);
-        let folder = temp.path().join("new");
+        let folder = root.join("new");
         fs::create_dir(&folder).unwrap();
         touch(&folder.join("new.jpg"));
-        let mut app = app_for_browser_tests(temp.path());
+        let mut app = app_for_browser_tests(&root);
         app.rescan();
         finish_reads(&mut app);
         app.state.delete_queue.insert(old.clone());
@@ -8082,7 +8083,7 @@ mod tests {
                 key_press(egui::Key::O),
             ],
         );
-        assert_eq!(app.state.directory, temp.path());
+        assert_eq!(app.state.directory, root);
         assert!(app.media_actions_blocked());
         assert_eq!(app.state.current_path(), Some(old.clone()));
         app.confirm_delete();
@@ -8107,12 +8108,13 @@ mod tests {
     #[test]
     fn latest_directory_intent_wins_and_focus_pauses_rather_than_restarts_the_scan() {
         let temp = tempdir().unwrap();
-        let first = temp.path().join("first");
-        let second = temp.path().join("second");
+        let root = temp.path().canonicalize().unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
         fs::create_dir(&first).unwrap();
         fs::create_dir(&second).unwrap();
         touch(&second.join("new.jpg"));
-        let mut app = app_for_browser_tests(temp.path());
+        let mut app = app_for_browser_tests(&root);
         let (started, release) = blocked_directory_read(&mut app, &first);
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         let stale = app.read_generation;
@@ -8125,7 +8127,7 @@ mod tests {
             started: true,
             ..MediaStreamUpdate::default()
         });
-        assert_eq!(app.state.directory, temp.path());
+        assert_eq!(app.state.directory, root);
         // Focus loss pauses the latest scan on its worker instead of
         // dropping it, so it is neither reissued nor restarted on return.
         assert_eq!(app.read_generation, latest);
@@ -8163,15 +8165,16 @@ mod tests {
     #[test]
     fn delayed_browser_selection_waits_for_focus_and_cached_file_selection_stays_fast() {
         let temp = tempdir().unwrap();
-        touch(&temp.path().join("a.jpg"));
-        touch(&temp.path().join("b.jpg"));
-        let mut app = app_for_browser_tests(temp.path());
+        let root = temp.path().canonicalize().unwrap();
+        touch(&root.join("a.jpg"));
+        touch(&root.join("b.jpg"));
+        let mut app = app_for_browser_tests(&root);
         app.rescan();
         finish_reads(&mut app);
         app.state.browser = Some(
             BrowserState::for_directory(
-                temp.path().to_path_buf(),
-                Some(temp.path().join("a.jpg")),
+                root.clone(),
+                Some(root.join("a.jpg")),
                 HashMap::new(),
                 false,
                 &["jpg".to_owned()],
@@ -8189,11 +8192,11 @@ mod tests {
         let ctx = egui::Context::default();
         frame_output(&mut app, &ctx, false, 1.0);
         frame_output(&mut app, &ctx, false, 2.0);
-        assert_eq!(app.state.current_path(), Some(temp.path().join("a.jpg")));
+        assert_eq!(app.state.current_path(), Some(root.join("a.jpg")));
         assert!(app.pending_read.is_none());
         assert!(app.browser_apply_deadline.is_some());
         frame_output(&mut app, &ctx, true, 3.0);
-        assert_eq!(app.state.current_path(), Some(temp.path().join("b.jpg")));
+        assert_eq!(app.state.current_path(), Some(root.join("b.jpg")));
         assert!(
             app.pending_read.is_none(),
             "already loaded files need no read job"
@@ -8253,16 +8256,17 @@ mod tests {
     #[test]
     fn failed_manual_read_preserves_queue_cache_and_old_view() {
         let temp = tempdir().unwrap();
-        let path = temp.path().join("image.jpg");
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("image.jpg");
         touch(&path);
-        let mut app = app_for_browser_tests(temp.path());
+        let mut app = app_for_browser_tests(&root);
         app.rescan();
         finish_reads(&mut app);
         app.state.delete_queue.insert(path.clone());
         let generation = app.decode_generation;
-        app.queue_directory(temp.path().join("missing"), None);
+        app.queue_directory(root.join("missing"), None);
         finish_reads(&mut app);
-        assert_eq!(app.state.directory, temp.path());
+        assert_eq!(app.state.directory, root);
         assert_eq!(app.state.current_path(), Some(path));
         assert_eq!(app.state.queue_count(), 1);
         assert_eq!(app.decode_generation, generation);
@@ -8273,12 +8277,13 @@ mod tests {
     #[test]
     fn async_sort_preserves_latest_selection_and_queue_even_when_membership_is_unchanged() {
         let temp = tempdir().unwrap();
-        touch(&temp.path().join("a.jpg"));
-        touch(&temp.path().join("b.jpg"));
-        let mut app = app_for_browser_tests(temp.path());
+        let root = temp.path().canonicalize().unwrap();
+        touch(&root.join("a.jpg"));
+        touch(&root.join("b.jpg"));
+        let mut app = app_for_browser_tests(&root);
         app.rescan();
         finish_reads(&mut app);
-        app.state.delete_queue.insert(temp.path().join("a.jpg"));
+        app.state.delete_queue.insert(root.join("a.jpg"));
         app.resort(SortMode::NameDesc);
         let current = app.state.entries[1].path.clone();
         app.set_current_index(1);

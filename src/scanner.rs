@@ -633,7 +633,7 @@ mod tests {
                     .strip_prefix(temp.path())
                     .unwrap()
                     .to_string_lossy()
-                    .into_owned()
+                    .replace(std::path::MAIN_SEPARATOR, "/")
             })
             .collect::<Vec<_>>();
 
