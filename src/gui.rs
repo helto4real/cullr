@@ -843,6 +843,8 @@ struct ScanView {
     cleared_queue: usize,
     /// Folders this scan listed, for the final watch set.
     directories: HashSet<PathBuf>,
+    /// Files deleted while the scan runs. It may have listed them already.
+    deleted: HashSet<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -1415,6 +1417,7 @@ impl GuiApp {
                 progress: ScanProgress::default(),
                 cleared_queue,
                 directories: HashSet::new(),
+                deleted: HashSet::new(),
             }),
         });
         self.sync_browser_to_current_path();
@@ -1442,7 +1445,7 @@ impl GuiApp {
     /// Add streamed entries without moving what is shown: entries go at the
     /// end, except those found before the provisional entry, which go just
     /// in front of it.
-    fn append_stream_entries(&mut self, batch: Vec<MediaEntry>) {
+    fn append_stream_entries(&mut self, mut batch: Vec<MediaEntry>) {
         if batch.is_empty() {
             return;
         }
@@ -1453,6 +1456,9 @@ impl GuiApp {
         else {
             return;
         };
+        if !scan.deleted.is_empty() {
+            batch.retain(|entry| !scan.deleted.contains(&entry.path));
+        }
         let mut batch = batch.into_iter();
         if let Some(provisional) = scan.provisional.take() {
             // A provisional entry that is no longer last was deleted while
@@ -3532,14 +3538,19 @@ impl GuiApp {
         if self.media_actions_blocked() {
             return;
         }
-        // A streaming scan only ever adds what it lists after the delete, so
-        // it may continue; any other read could restore deleted entries.
+        // A streaming scan may continue, because it is told below what was
+        // deleted; any other read could restore deleted entries.
         if !self.stream_active() {
             self.cancel_read();
         }
         self.stop_active_video();
         self.state.confirm_delete = false;
         let report = delete::delete_queued(&mut self.state, self.dry_run);
+        if !report.dry_run
+            && let Some(scan) = self.scan_view_mut()
+        {
+            scan.deleted.extend(report.deleted.iter().cloned());
+        }
         let verb = if report.dry_run {
             "would delete"
         } else {
@@ -8007,6 +8018,43 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(entry_names(&app), names(&expected), "deleting {delete:?}");
         }
+    }
+
+    #[test]
+    fn a_file_deleted_during_a_scan_stays_gone_when_the_scan_lists_it_later() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["a", "b", "c", "m"] {
+            touch(&root.join(format!("{name}.jpg")));
+        }
+        let mut app = app_for_browser_tests(&root);
+        app.dry_run = false;
+        app.state.sort_mode = SortMode::NameAsc;
+        app.rescan();
+        finish_reads(&mut app);
+        let selected = root.join("m.jpg");
+        app.set_current_index(3);
+        let (reached, release) = gated_view_load(&mut app, &root, 2, Some(selected.clone()));
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        pump_until(&mut app, |app| app.state.entries.len() == 3);
+        let listed = app.state.current_entry().unwrap().clone();
+        assert_eq!(listed.path, selected);
+
+        app.state.delete_queue.insert(selected);
+        app.confirm_delete();
+        assert_eq!(entry_names(&app), names(&["a.jpg", "b.jpg"]));
+
+        // The scan read the file's folder before the delete.
+        app.handle_stream_update(MediaStreamUpdate {
+            generation: app.read_generation,
+            entries: vec![listed],
+            ..MediaStreamUpdate::default()
+        });
+        assert_eq!(entry_names(&app), names(&["a.jpg", "b.jpg"]));
+
+        release.send(()).unwrap();
+        finish_reads(&mut app);
+        assert_eq!(entry_names(&app), names(&["a.jpg", "b.jpg", "c.jpg"]));
     }
 
     #[test]
