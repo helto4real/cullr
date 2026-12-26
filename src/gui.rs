@@ -5211,6 +5211,330 @@ fn focus_playback_effect(
     }
 }
 
+pub fn run(cli: Cli) -> Result<()> {
+    let mut app = prepare_launch(&cli)?;
+    tracing::debug!(
+        directory = %app.state.directory.display(),
+        selected_files = app.state.selected_files.as_ref().map(IndexSet::len).unwrap_or(0),
+        "opening"
+    );
+
+    let options = eframe::NativeOptions {
+        // Avoid the NVIDIA/Wayland swap_buffers wait observed during workspace switches.
+        vsync: false,
+        viewport: egui::ViewportBuilder::default()
+            .with_title(APP_IDENTITY)
+            .with_inner_size([1280.0, 800.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        APP_IDENTITY,
+        options,
+        Box::new(move |cc| {
+            app.attach_watcher(&cc.egui_ctx);
+            app.start_launch_load();
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|error| anyhow!("eframe failed: {error}"))?;
+    Ok(())
+}
+
+/// Everything about a launch that can be decided without listing a folder.
+/// The window opens with this state and the folder loads in the background
+/// (see [`GuiApp::start_launch_load`]), so nothing scans before it exists.
+fn prepare_launch(cli: &Cli) -> Result<GuiApp> {
+    let launch = resolve_launch(&cli.paths, cli.directory.as_deref())?;
+    let extensions = cli.resolved_extensions();
+    // One file is cheap to check, and a filtered-out file is still a launch error.
+    let initial_entry = launch_file_entry(&launch, &extensions)?;
+    let browser_launch =
+        cli.view == CliViewMode::Browser && matches!(launch, LaunchTarget::Directory { .. });
+    let mut state = AppState::new(
+        launch.directory().to_path_buf(),
+        cli.recursive,
+        cli.hidden,
+        MediaMode::from(cli.media),
+        extensions,
+        default_sort_mode(cli.initial_sort_mode(), cli.sort.is_some(), cli.recursive),
+        Vec::new(),
+    );
+    if let LaunchTarget::SelectedFiles { files, .. } = &launch {
+        state.selected_files = Some(files.iter().cloned().collect());
+    }
+    state.mode = initial_view_mode_for_launch(&launch);
+    // The requested file is shown at once while its folder loads. A browser
+    // launch lists the browser's folder first, which then loads the file.
+    if !browser_launch && let Some(entry) = &initial_entry {
+        state.entries = vec![entry.clone()];
+    }
+    let mut app = GuiApp::new(
+        state,
+        cli.locale.clone(),
+        cli.dry_run_delete,
+        cli.auto_next,
+        launch.empty_media_target(),
+    );
+    app.sort_explicit = cli.sort.is_some();
+    app.pending_initial_video_autoplay = initial_entry
+        .as_ref()
+        .filter(|entry| entry.media_kind.is_video())
+        .map(|entry| entry.path.clone());
+    app.launch_plan = Some(LaunchPlan {
+        initial_file: launch.initial_file().cloned(),
+        browser_target: browser_launch.then(|| {
+            launch
+                .initial_file()
+                .cloned()
+                .unwrap_or_else(|| launch.directory().to_path_buf())
+        }),
+    });
+    Ok(app)
+}
+
+/// How the first load of a launch proceeds once the window exists.
+struct LaunchPlan {
+    initial_file: Option<PathBuf>,
+    /// Open the browser on this path's folder, selecting it.
+    browser_target: Option<PathBuf>,
+}
+
+/// Without an explicit `--sort`, a recursive view sorts by name (path
+/// order), which a scan streams in final order; a flat view keeps the order
+/// files were discovered in.
+fn default_sort_mode(requested: SortMode, explicit: bool, recursive: bool) -> SortMode {
+    if explicit {
+        requested
+    } else if recursive {
+        SortMode::NameAsc
+    } else {
+        SortMode::Discovered
+    }
+}
+
+/// The entry for a launch's requested file, or an error if the active filters
+/// exclude it. One `stat` (and, for `.ts`, a short probe) of one named file.
+fn launch_file_entry(launch: &LaunchTarget, extensions: &[String]) -> Result<Option<MediaEntry>> {
+    let Some(initial_file) = launch.initial_file() else {
+        return Ok(None);
+    };
+    scan_files(std::slice::from_ref(initial_file), extensions)?
+        .pop()
+        .map(Some)
+        .ok_or_else(|| {
+            anyhow!(
+                "requested file is unsupported or excluded by the active filters: {}",
+                initial_file.display()
+            )
+        })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LaunchTarget {
+    Directory {
+        directory: PathBuf,
+        initial_file: Option<PathBuf>,
+    },
+    SelectedFiles {
+        directory: PathBuf,
+        files: Vec<PathBuf>,
+    },
+}
+
+impl LaunchTarget {
+    fn directory(&self) -> &Path {
+        match self {
+            Self::Directory { directory, .. } | Self::SelectedFiles { directory, .. } => directory,
+        }
+    }
+
+    fn initial_file(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Directory { initial_file, .. } => initial_file.as_ref(),
+            Self::SelectedFiles { .. } => None,
+        }
+    }
+
+    fn empty_media_target(&self) -> PathBuf {
+        match self {
+            Self::Directory {
+                directory,
+                initial_file,
+            } => initial_file.clone().unwrap_or_else(|| directory.clone()),
+            Self::SelectedFiles { directory, files } => {
+                files.first().cloned().unwrap_or_else(|| directory.clone())
+            }
+        }
+    }
+}
+
+fn resolve_launch(paths: &[PathBuf], directory: Option<&Path>) -> Result<LaunchTarget> {
+    if paths.len() > 1 {
+        return resolve_selected_files(paths);
+    }
+
+    let input = paths.first().map(PathBuf::as_path).or(directory);
+    let (directory, initial_file) = resolve_input(input)?;
+    Ok(LaunchTarget::Directory {
+        directory,
+        initial_file,
+    })
+}
+
+fn resolve_selected_files(paths: &[PathBuf]) -> Result<LaunchTarget> {
+    let mut seen = IndexSet::new();
+    let mut files = Vec::new();
+
+    for path in paths {
+        let input_metadata = fs::symlink_metadata(path)
+            .with_context(|| format!("failed to inspect {}", path.display()))?;
+        if input_metadata.file_type().is_symlink() {
+            return Err(anyhow!(
+                "refusing to open symlink as a selected file: {}",
+                path.display()
+            ));
+        }
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("failed to resolve {}", path.display()))?;
+        if canonical.is_dir() {
+            return Err(anyhow!(
+                "{} is a directory; multiple path launch accepts files only",
+                canonical.display()
+            ));
+        }
+        if !canonical.is_file() {
+            return Err(anyhow!("{} is not a file", canonical.display()));
+        }
+        if seen.insert(canonical.clone()) {
+            files.push(canonical);
+        }
+    }
+
+    let first = files
+        .first()
+        .context("selected file launch requires at least one file")?;
+    let directory = first
+        .parent()
+        .context("selected file has no parent directory")?
+        .to_path_buf();
+
+    Ok(LaunchTarget::SelectedFiles { directory, files })
+}
+
+#[cfg(test)]
+fn scan_state_entries(state: &AppState) -> Result<Vec<MediaEntry>> {
+    use crate::scanner::scan_directory;
+
+    if let Some(selected_files) = &state.selected_files {
+        let files = selected_files.iter().cloned().collect::<Vec<_>>();
+        scan_files(&files, &state.extensions)
+    } else {
+        scan_directory(ScanOptions {
+            root: state.directory.clone(),
+            recursive: state.recursive,
+            include_hidden: state.include_hidden,
+            extensions: state.extensions.clone(),
+        })
+    }
+}
+
+/// Whether a settled change can alter the media list. Changes under hidden
+/// folders (unless hidden files are shown) and files outside the active
+/// extensions are ignored; folder changes count in a recursive view, where a
+/// new, removed or renamed folder adds or drops its media.
+fn path_affects_media_state(
+    changed: &ChangedPath,
+    state: &AppState,
+    known_directories: &HashSet<PathBuf>,
+) -> bool {
+    let path = changed.path.as_path();
+    if let Some(selected_files) = &state.selected_files {
+        return selected_files
+            .iter()
+            .any(|file| path == file || file.parent().is_some_and(|parent| path == parent));
+    }
+    let in_scope = if state.recursive {
+        path_is_within(path, &state.directory)
+    } else {
+        path_affects_flat_directory(path, &state.directory)
+    };
+    if !in_scope {
+        return false;
+    }
+    let Ok(relative) = path.strip_prefix(&state.directory) else {
+        return false;
+    };
+    if relative.as_os_str().is_empty() {
+        // The root itself changed (removed, renamed, or replaced).
+        return true;
+    }
+    if !state.include_hidden
+        && relative
+            .components()
+            .any(|component| crate::scanner::is_hidden_name(component.as_os_str()))
+    {
+        return false;
+    }
+    if changed.is_dir || known_directories.contains(path) {
+        return state.recursive;
+    }
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            state
+                .extensions
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(extension))
+        })
+}
+
+fn path_affects_flat_directory(path: &Path, directory: &Path) -> bool {
+    path == directory || path.parent().is_some_and(|parent| parent == directory)
+}
+
+fn initial_view_mode_for_launch(launch: &LaunchTarget) -> ViewMode {
+    match launch {
+        LaunchTarget::Directory { initial_file, .. } => initial_view_mode(initial_file.as_deref()),
+        LaunchTarget::SelectedFiles { .. } => ViewMode::Grid,
+    }
+}
+
+/// Resolve the input path into a directory to scan plus, if a file was given,
+/// the specific file to open. A file implies its parent directory.
+fn resolve_input(input: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>)> {
+    let path = match input {
+        Some(path) => path.to_path_buf(),
+        None => std::env::current_dir().context("failed to read current directory")?,
+    };
+    let input_metadata = fs::symlink_metadata(&path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("failed to resolve {}", path.display()))?;
+
+    if canonical.is_dir() {
+        Ok((canonical, None))
+    } else if canonical.is_file() {
+        if input_metadata.file_type().is_symlink() {
+            return Err(anyhow!(
+                "refusing to open symlink as a media file: {}",
+                path.display()
+            ));
+        }
+        let directory = canonical
+            .parent()
+            .context("file has no parent directory")?
+            .to_path_buf();
+        Ok((directory, Some(canonical)))
+    } else {
+        Err(anyhow!(
+            "{} is not a file or directory",
+            canonical.display()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9750,329 +10074,5 @@ mod tests {
             dimensions_attempted: false,
             exif_attempted: false,
         }
-    }
-}
-
-pub fn run(cli: Cli) -> Result<()> {
-    let mut app = prepare_launch(&cli)?;
-    tracing::debug!(
-        directory = %app.state.directory.display(),
-        selected_files = app.state.selected_files.as_ref().map(IndexSet::len).unwrap_or(0),
-        "opening"
-    );
-
-    let options = eframe::NativeOptions {
-        // Avoid the NVIDIA/Wayland swap_buffers wait observed during workspace switches.
-        vsync: false,
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_IDENTITY)
-            .with_inner_size([1280.0, 800.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        APP_IDENTITY,
-        options,
-        Box::new(move |cc| {
-            app.attach_watcher(&cc.egui_ctx);
-            app.start_launch_load();
-            Ok(Box::new(app))
-        }),
-    )
-    .map_err(|error| anyhow!("eframe failed: {error}"))?;
-    Ok(())
-}
-
-/// Everything about a launch that can be decided without listing a folder.
-/// The window opens with this state and the folder loads in the background
-/// (see [`GuiApp::start_launch_load`]), so nothing scans before it exists.
-fn prepare_launch(cli: &Cli) -> Result<GuiApp> {
-    let launch = resolve_launch(&cli.paths, cli.directory.as_deref())?;
-    let extensions = cli.resolved_extensions();
-    // One file is cheap to check, and a filtered-out file is still a launch error.
-    let initial_entry = launch_file_entry(&launch, &extensions)?;
-    let browser_launch =
-        cli.view == CliViewMode::Browser && matches!(launch, LaunchTarget::Directory { .. });
-    let mut state = AppState::new(
-        launch.directory().to_path_buf(),
-        cli.recursive,
-        cli.hidden,
-        MediaMode::from(cli.media),
-        extensions,
-        default_sort_mode(cli.initial_sort_mode(), cli.sort.is_some(), cli.recursive),
-        Vec::new(),
-    );
-    if let LaunchTarget::SelectedFiles { files, .. } = &launch {
-        state.selected_files = Some(files.iter().cloned().collect());
-    }
-    state.mode = initial_view_mode_for_launch(&launch);
-    // The requested file is shown at once while its folder loads. A browser
-    // launch lists the browser's folder first, which then loads the file.
-    if !browser_launch && let Some(entry) = &initial_entry {
-        state.entries = vec![entry.clone()];
-    }
-    let mut app = GuiApp::new(
-        state,
-        cli.locale.clone(),
-        cli.dry_run_delete,
-        cli.auto_next,
-        launch.empty_media_target(),
-    );
-    app.sort_explicit = cli.sort.is_some();
-    app.pending_initial_video_autoplay = initial_entry
-        .as_ref()
-        .filter(|entry| entry.media_kind.is_video())
-        .map(|entry| entry.path.clone());
-    app.launch_plan = Some(LaunchPlan {
-        initial_file: launch.initial_file().cloned(),
-        browser_target: browser_launch.then(|| {
-            launch
-                .initial_file()
-                .cloned()
-                .unwrap_or_else(|| launch.directory().to_path_buf())
-        }),
-    });
-    Ok(app)
-}
-
-/// How the first load of a launch proceeds once the window exists.
-struct LaunchPlan {
-    initial_file: Option<PathBuf>,
-    /// Open the browser on this path's folder, selecting it.
-    browser_target: Option<PathBuf>,
-}
-
-/// Without an explicit `--sort`, a recursive view sorts by name (path
-/// order), which a scan streams in final order; a flat view keeps the order
-/// files were discovered in.
-fn default_sort_mode(requested: SortMode, explicit: bool, recursive: bool) -> SortMode {
-    if explicit {
-        requested
-    } else if recursive {
-        SortMode::NameAsc
-    } else {
-        SortMode::Discovered
-    }
-}
-
-/// The entry for a launch's requested file, or an error if the active filters
-/// exclude it. One `stat` (and, for `.ts`, a short probe) of one named file.
-fn launch_file_entry(launch: &LaunchTarget, extensions: &[String]) -> Result<Option<MediaEntry>> {
-    let Some(initial_file) = launch.initial_file() else {
-        return Ok(None);
-    };
-    scan_files(std::slice::from_ref(initial_file), extensions)?
-        .pop()
-        .map(Some)
-        .ok_or_else(|| {
-            anyhow!(
-                "requested file is unsupported or excluded by the active filters: {}",
-                initial_file.display()
-            )
-        })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LaunchTarget {
-    Directory {
-        directory: PathBuf,
-        initial_file: Option<PathBuf>,
-    },
-    SelectedFiles {
-        directory: PathBuf,
-        files: Vec<PathBuf>,
-    },
-}
-
-impl LaunchTarget {
-    fn directory(&self) -> &Path {
-        match self {
-            Self::Directory { directory, .. } | Self::SelectedFiles { directory, .. } => directory,
-        }
-    }
-
-    fn initial_file(&self) -> Option<&PathBuf> {
-        match self {
-            Self::Directory { initial_file, .. } => initial_file.as_ref(),
-            Self::SelectedFiles { .. } => None,
-        }
-    }
-
-    fn empty_media_target(&self) -> PathBuf {
-        match self {
-            Self::Directory {
-                directory,
-                initial_file,
-            } => initial_file.clone().unwrap_or_else(|| directory.clone()),
-            Self::SelectedFiles { directory, files } => {
-                files.first().cloned().unwrap_or_else(|| directory.clone())
-            }
-        }
-    }
-}
-
-fn resolve_launch(paths: &[PathBuf], directory: Option<&Path>) -> Result<LaunchTarget> {
-    if paths.len() > 1 {
-        return resolve_selected_files(paths);
-    }
-
-    let input = paths.first().map(PathBuf::as_path).or(directory);
-    let (directory, initial_file) = resolve_input(input)?;
-    Ok(LaunchTarget::Directory {
-        directory,
-        initial_file,
-    })
-}
-
-fn resolve_selected_files(paths: &[PathBuf]) -> Result<LaunchTarget> {
-    let mut seen = IndexSet::new();
-    let mut files = Vec::new();
-
-    for path in paths {
-        let input_metadata = fs::symlink_metadata(path)
-            .with_context(|| format!("failed to inspect {}", path.display()))?;
-        if input_metadata.file_type().is_symlink() {
-            return Err(anyhow!(
-                "refusing to open symlink as a selected file: {}",
-                path.display()
-            ));
-        }
-        let canonical = path
-            .canonicalize()
-            .with_context(|| format!("failed to resolve {}", path.display()))?;
-        if canonical.is_dir() {
-            return Err(anyhow!(
-                "{} is a directory; multiple path launch accepts files only",
-                canonical.display()
-            ));
-        }
-        if !canonical.is_file() {
-            return Err(anyhow!("{} is not a file", canonical.display()));
-        }
-        if seen.insert(canonical.clone()) {
-            files.push(canonical);
-        }
-    }
-
-    let first = files
-        .first()
-        .context("selected file launch requires at least one file")?;
-    let directory = first
-        .parent()
-        .context("selected file has no parent directory")?
-        .to_path_buf();
-
-    Ok(LaunchTarget::SelectedFiles { directory, files })
-}
-
-#[cfg(test)]
-fn scan_state_entries(state: &AppState) -> Result<Vec<MediaEntry>> {
-    use crate::scanner::scan_directory;
-
-    if let Some(selected_files) = &state.selected_files {
-        let files = selected_files.iter().cloned().collect::<Vec<_>>();
-        scan_files(&files, &state.extensions)
-    } else {
-        scan_directory(ScanOptions {
-            root: state.directory.clone(),
-            recursive: state.recursive,
-            include_hidden: state.include_hidden,
-            extensions: state.extensions.clone(),
-        })
-    }
-}
-
-/// Whether a settled change can alter the media list. Changes under hidden
-/// folders (unless hidden files are shown) and files outside the active
-/// extensions are ignored; folder changes count in a recursive view, where a
-/// new, removed or renamed folder adds or drops its media.
-fn path_affects_media_state(
-    changed: &ChangedPath,
-    state: &AppState,
-    known_directories: &HashSet<PathBuf>,
-) -> bool {
-    let path = changed.path.as_path();
-    if let Some(selected_files) = &state.selected_files {
-        return selected_files
-            .iter()
-            .any(|file| path == file || file.parent().is_some_and(|parent| path == parent));
-    }
-    let in_scope = if state.recursive {
-        path_is_within(path, &state.directory)
-    } else {
-        path_affects_flat_directory(path, &state.directory)
-    };
-    if !in_scope {
-        return false;
-    }
-    let Ok(relative) = path.strip_prefix(&state.directory) else {
-        return false;
-    };
-    if relative.as_os_str().is_empty() {
-        // The root itself changed (removed, renamed, or replaced).
-        return true;
-    }
-    if !state.include_hidden
-        && relative
-            .components()
-            .any(|component| crate::scanner::is_hidden_name(component.as_os_str()))
-    {
-        return false;
-    }
-    if changed.is_dir || known_directories.contains(path) {
-        return state.recursive;
-    }
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            state
-                .extensions
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(extension))
-        })
-}
-
-fn path_affects_flat_directory(path: &Path, directory: &Path) -> bool {
-    path == directory || path.parent().is_some_and(|parent| parent == directory)
-}
-
-fn initial_view_mode_for_launch(launch: &LaunchTarget) -> ViewMode {
-    match launch {
-        LaunchTarget::Directory { initial_file, .. } => initial_view_mode(initial_file.as_deref()),
-        LaunchTarget::SelectedFiles { .. } => ViewMode::Grid,
-    }
-}
-
-/// Resolve the input path into a directory to scan plus, if a file was given,
-/// the specific file to open. A file implies its parent directory.
-fn resolve_input(input: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>)> {
-    let path = match input {
-        Some(path) => path.to_path_buf(),
-        None => std::env::current_dir().context("failed to read current directory")?,
-    };
-    let input_metadata = fs::symlink_metadata(&path)
-        .with_context(|| format!("failed to inspect {}", path.display()))?;
-    let canonical = path
-        .canonicalize()
-        .with_context(|| format!("failed to resolve {}", path.display()))?;
-
-    if canonical.is_dir() {
-        Ok((canonical, None))
-    } else if canonical.is_file() {
-        if input_metadata.file_type().is_symlink() {
-            return Err(anyhow!(
-                "refusing to open symlink as a media file: {}",
-                path.display()
-            ));
-        }
-        let directory = canonical
-            .parent()
-            .context("file has no parent directory")?
-            .to_path_buf();
-        Ok((directory, Some(canonical)))
-    } else {
-        Err(anyhow!(
-            "{} is not a file or directory",
-            canonical.display()
-        ))
     }
 }
