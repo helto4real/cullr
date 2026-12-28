@@ -1,9 +1,13 @@
 use anyhow::Context;
 use clap::Parser;
-use cullr::{cli::Cli, gui};
+use cullr::{cli::Cli, gui, software_gl};
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if cli.no_gpu {
+        // SAFETY: nothing has started a thread or loaded OpenGL yet.
+        unsafe { software_gl::force()? };
+    }
     init_tracing();
     gui::run(cli).context("cullr failed")
 }

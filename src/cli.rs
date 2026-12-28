@@ -44,6 +44,11 @@ pub struct Cli {
 
     #[arg(long)]
     pub auto_next: bool,
+
+    /// Always draw the window on the CPU, so cullr uses no VRAM (Linux, needs Mesa).
+    /// Without it, cullr does so only if the GPU is full or unusable at launch.
+    #[arg(long)]
+    pub no_gpu: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -173,6 +178,7 @@ mod tests {
             dry_run_delete: false,
             hidden: false,
             auto_next: false,
+            no_gpu: false,
         };
 
         let extensions = cli.resolved_extensions();
@@ -195,6 +201,7 @@ mod tests {
             dry_run_delete: false,
             hidden: false,
             auto_next: false,
+            no_gpu: false,
         };
 
         assert_eq!(cli.resolved_extensions(), vec!["mp4".to_owned()]);
@@ -212,6 +219,12 @@ mod tests {
 
         assert!(cli.auto_next);
         assert_eq!(cli.paths, vec![PathBuf::from("/tmp/media")]);
+    }
+
+    #[test]
+    fn no_gpu_flag_parses() {
+        assert!(Cli::parse_from(["cullr", "--no-gpu"]).no_gpu);
+        assert!(!Cli::parse_from(["cullr"]).no_gpu);
     }
 
     #[test]

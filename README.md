@@ -70,6 +70,7 @@ Usage: cullr [OPTIONS] [PATH]...
 | `--dry-run-delete` | Exercise the delete flow without deleting files. |
 | `--hidden` | Include hidden files and directories. |
 | `--auto-next` | Automatically advance to the next video when playback ends. |
+| `--no-gpu` | Always draw the window on the CPU, so `cullr` uses no VRAM. Linux only; see [Running Without the GPU](#running-without-the-gpu). |
 
 If no path or directory is supplied, `cullr` opens the current working
 directory. If multiple paths are supplied, they must all be files.
@@ -83,6 +84,33 @@ The window opens before anything is scanned. A requested file is shown at
 once while its folder loads around it, and a folder's media appears as the
 scan finds it; the status bar counts files and folders until the scan is
 done.
+
+### Running Without the GPU
+
+Images and video are always decoded on the CPU; the GPU only draws the window
+and holds its textures. With `--no-gpu`, Mesa's software renderer (llvmpipe)
+does that too, which helps when something else, such as image generation,
+needs all the VRAM:
+
+```sh
+cullr --no-gpu /path/to/media
+```
+
+Without the flag, `cullr` makes this choice itself at launch: it restarts with
+`--no-gpu` before showing a window if less than 384 MiB of VRAM is free, or if
+the GPU cannot be used at all. The choice holds until `cullr` is closed; the
+status bar shows `CPU` while the window is drawn without the GPU.
+
+- The launch check needs a driver that reports the whole system's VRAM use, as
+  NVIDIA's does. Mesa's AMD driver counts only `cullr`'s own, so use the flag
+  there. GPUs with less than 2 GiB of VRAM, usually integrated ones, are not
+  checked.
+- Linux only so far, and Mesa's OpenGL drivers must be installed, also on
+  systems that use the NVIDIA driver. `cullr` exits with an error if OpenGL
+  would still run on the GPU.
+- Textures use ordinary RAM instead of VRAM, and drawing uses more CPU,
+  most noticeably for video in a large window.
+- The desktop's compositor still keeps its own copy of the window in VRAM.
 
 ## Scanning and Sorting
 

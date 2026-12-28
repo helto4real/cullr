@@ -7,6 +7,7 @@ pub mod gui;
 pub mod metadata;
 pub mod refresh;
 pub mod scanner;
+pub mod software_gl;
 pub mod sorter;
 pub mod state;
 pub mod video;

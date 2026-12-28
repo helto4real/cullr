@@ -7,10 +7,12 @@
 //! for free (no terminal graphics protocol, no per-frame re-transmission).
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -43,7 +45,7 @@ use crate::{
         ScanProgress, StreamCompletion, StreamFailure, TimeSortRefinement, same_scanned_file,
     },
     scanner::{ScanOptions, scan_files},
-    sorter,
+    software_gl, sorter,
     state::{
         AppState, BrowserEntry, BrowserEntryKind, BrowserPaneFocus, BrowserState, MediaEntry,
         MediaKind, MediaMode, SortMode, ViewMode, ZoomMode,
@@ -484,14 +486,6 @@ fn run_decode(
     }
 }
 
-/// What the preview shows instead of an image the GPU had no memory for.
-fn vram_shortfall_message(name: &str, shortfall: &VramShortfall) -> String {
-    format!(
-        "Not enough free video memory to show {name}\n{}",
-        shortfall.describe()
-    )
-}
-
 fn color_image_from_rgba(image: image::RgbaImage) -> egui::ColorImage {
     let size = [image.width() as usize, image.height() as usize];
     egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw())
@@ -632,6 +626,8 @@ struct GuiApp {
     selection_autoplay_armed: bool,
     repeat_video: bool,
     auto_next: bool,
+    /// The window is drawn on the CPU (`--no-gpu`), shown in the status bar.
+    software_rendering: bool,
     media_type_badges_visible: bool,
     video_progress_overlay_visible_until: f64,
     empty_media_target: PathBuf,
@@ -925,6 +921,7 @@ impl GuiApp {
             selection_autoplay_armed: false,
             repeat_video: false,
             auto_next,
+            software_rendering: false,
             media_type_badges_visible: true,
             video_progress_overlay_visible_until: 0.0,
             empty_media_target,
@@ -2254,6 +2251,7 @@ impl GuiApp {
                                 needed_bytes: texture_bytes,
                                 free_bytes: Some(free_bytes),
                                 upload_failed: false,
+                                system_memory: self.vram.uses_system_memory(),
                                 at: Instant::now(),
                             },
                         );
@@ -4128,7 +4126,7 @@ impl GuiApp {
             self.draw_video_progress_overlay(ui, image_rect.intersect(container_rect), progress);
         } else if let Some(shortfall) = self.vram_failed.get(&key) {
             ui.centered_and_justified(|ui| {
-                ui.label(vram_shortfall_message(&name, shortfall));
+                ui.label(shortfall.describe(&name));
             });
         } else if let Some(error) = self.failed.get(&key) {
             ui.centered_and_justified(|ui| {
@@ -4536,6 +4534,7 @@ impl GuiApp {
                     needed_bytes: bytes,
                     free_bytes: self.vram_free_bytes,
                     upload_failed: true,
+                    system_memory: self.vram.uses_system_memory(),
                     at: now,
                 },
             );
@@ -4668,6 +4667,11 @@ impl GuiApp {
             ui.horizontal(|ui| {
                 ui.monospace(APP_IDENTITY);
                 ui.separator();
+                if self.software_rendering {
+                    ui.label("CPU")
+                        .on_hover_text("Drawn on the CPU, without video memory");
+                    ui.separator();
+                }
                 if let Some(yank) = yank {
                     ui.label(egui::RichText::new(yank).strong());
                     ui.separator();
@@ -5230,6 +5234,7 @@ pub fn run(cli: Cli) -> Result<()> {
         "opening"
     );
 
+    let no_gpu = cli.no_gpu;
     let options = eframe::NativeOptions {
         // Avoid the NVIDIA/Wayland swap_buffers wait observed during workspace switches.
         vsync: false,
@@ -5238,17 +5243,44 @@ pub fn run(cli: Cli) -> Result<()> {
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    // Set once the app runs: from then on it holds state a restart would lose.
+    let started = Rc::new(Cell::new(false));
+    let app_started = Rc::clone(&started);
+    let result = eframe::run_native(
         APP_IDENTITY,
         options,
         Box::new(move |cc| {
+            if no_gpu {
+                software_gl::verify(cc.gl.as_deref())?;
+            } else if let Some(free_bytes) = cc.gl.as_deref().and_then(vram::shortage_at_launch)
+                && software_gl::is_available()
+            {
+                let free_mib = free_bytes / (1024 * 1024);
+                return Err(format!("only {free_mib} MiB of video memory is free").into());
+            }
+            app_started.set(true);
+            app.software_rendering = no_gpu;
             app.attach_watcher(&cc.egui_ctx);
             app.start_launch_load();
             Ok(Box::new(app))
         }),
+    );
+    let Err(error) = result else {
+        return Ok(());
+    };
+    if !no_gpu && !started.get() && is_gpu_failure(&error) && software_gl::is_available() {
+        tracing::warn!(%error, "cannot use the GPU; restarting with --no-gpu");
+        return Err(software_gl::relaunch());
+    }
+    Err(anyhow!("eframe failed: {error}"))
+}
+
+/// Whether a launch failed for want of a usable GPU, rather than a window.
+fn is_gpu_failure(error: &eframe::Error) -> bool {
+    !matches!(
+        error,
+        eframe::Error::Winit(_) | eframe::Error::WinitEventLoop(_)
     )
-    .map_err(|error| anyhow!("eframe failed: {error}"))?;
-    Ok(())
 }
 
 /// Everything about a launch that can be decided without listing a folder.
@@ -6548,7 +6580,7 @@ mod tests {
         assert!(!app.previews.contains(&key));
         let shortfall = app.vram_failed[&key];
         assert_eq!(shortfall.needed_bytes, 64 * MIB);
-        assert!(vram_shortfall_message("a.jpg", &shortfall).starts_with(
+        assert!(shortfall.describe("a.jpg").starts_with(
             "Not enough free video memory to show a.jpg\nIt needs 64 MiB; 64 MiB is free."
         ));
 
@@ -6590,7 +6622,8 @@ mod tests {
         let shortfall = app.vram_failed[&key];
         assert!(shortfall.upload_failed);
         assert!(
-            vram_shortfall_message("a.jpg", &shortfall)
+            shortfall
+                .describe("a.jpg")
                 .contains("The GPU ran out of memory while uploading it")
         );
     }

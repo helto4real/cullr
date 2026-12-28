@@ -15,6 +15,9 @@ pub(crate) const PRESSURE_ENTER_FREE_BYTES: u64 = 384 * MIB;
 /// Above this much free VRAM, cullr resumes normal caching. The gap to
 /// [`PRESSURE_ENTER_FREE_BYTES`] keeps cache refills from flipping the state.
 pub(crate) const PRESSURE_LEAVE_FREE_BYTES: u64 = 1024 * MIB;
+/// Least total VRAM for free VRAM to decide how cullr starts. Integrated GPUs
+/// often have less, all but a little of it in use, and borrow system memory.
+const LAUNCH_MIN_TOTAL_BYTES: u64 = 2048 * MIB;
 /// How often free VRAM is read while frames are painted.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 /// Free VRAM a texture upload must leave for the window's own buffers, which
@@ -27,6 +30,8 @@ const RETRY_MARGIN_BYTES: u64 = 256 * MIB;
 /// upload the driver keeps rejecting cannot loop at the frame rate.
 pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(3);
 
+/// `GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX`, in KiB.
+const NVX_DEDICATED_VIDMEM: u32 = 0x9047;
 /// `GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX`, in KiB.
 const NVX_CURRENT_AVAILABLE_VIDMEM: u32 = 0x9049;
 /// `GL_TEXTURE_FREE_MEMORY_ATI`; the first of its four values is the total
@@ -37,17 +42,32 @@ const ATI_TEXTURE_FREE_MEMORY: u32 = 0x87FC;
 enum Probe {
     Nvx,
     AtiMeminfo,
+    /// The renderer has no VRAM of its own: textures live in system memory.
+    SystemMemory,
 }
 
 impl Probe {
     fn detect(gl: &glow::Context) -> Option<Self> {
         let extensions = gl.supported_extensions();
         if extensions.contains("GL_NVX_gpu_memory_info") {
-            Some(Self::Nvx)
+            // SAFETY: the extension is advertised by the current context and
+            // the query writes a single integer.
+            let dedicated_kib = unsafe { gl.get_parameter_i32(NVX_DEDICATED_VIDMEM) };
+            Some(Self::from_dedicated_vidmem(dedicated_kib))
         } else if extensions.contains("GL_ATI_meminfo") {
             Some(Self::AtiMeminfo)
         } else {
             None
+        }
+    }
+
+    /// Mesa's software renderer answers the query but has no VRAM, so its free
+    /// VRAM is always 0. That must not be mistaken for a GPU that is full.
+    fn from_dedicated_vidmem(dedicated_kib: i32) -> Self {
+        if dedicated_kib == 0 {
+            Self::SystemMemory
+        } else {
+            Self::Nvx
         }
     }
 
@@ -63,6 +83,7 @@ impl Probe {
                 unsafe { gl.get_parameter_i32_slice(ATI_TEXTURE_FREE_MEMORY, &mut values) };
                 values[0]
             }
+            Self::SystemMemory => return None,
         };
         u64::try_from(kib).ok().map(|kib| kib.saturating_mul(1024))
     }
@@ -75,6 +96,31 @@ pub(crate) fn next_pressure(pressured: bool, free_bytes: u64) -> bool {
     } else {
         free_bytes < PRESSURE_ENTER_FREE_BYTES
     }
+}
+
+/// Free VRAM, if it is so low at launch that cullr should leave the GPU alone.
+///
+/// Only drivers that also report their total VRAM are considered. Mesa's AMD
+/// driver counts no other process's use, so it never reports low VRAM here.
+pub(crate) fn shortage_at_launch(gl: &glow::Context) -> Option<u64> {
+    if Probe::detect(gl)? != Probe::Nvx {
+        return None;
+    }
+    // SAFETY: `Probe::Nvx` means the current context advertises the extension,
+    // and the query writes a single integer.
+    let total_kib = unsafe { gl.get_parameter_i32(NVX_DEDICATED_VIDMEM) };
+    let total_bytes = u64::try_from(total_kib).ok()?.saturating_mul(1024);
+    let free_bytes = Probe::Nvx.free_bytes(gl)?;
+    tracing::debug!(
+        free_mib = free_bytes / MIB,
+        total_mib = total_bytes / MIB,
+        "VRAM at launch"
+    );
+    is_launch_shortage(free_bytes, total_bytes).then_some(free_bytes)
+}
+
+fn is_launch_shortage(free_bytes: u64, total_bytes: u64) -> bool {
+    total_bytes >= LAUNCH_MIN_TOTAL_BYTES && next_pressure(false, free_bytes)
 }
 
 /// A change in VRAM pressure, reported with the free VRAM that caused it.
@@ -107,6 +153,8 @@ pub(crate) struct VramShortfall {
     pub(crate) free_bytes: Option<u64>,
     /// Whether the driver rejected the upload, rather than cullr declining it.
     pub(crate) upload_failed: bool,
+    /// Whether textures live in system memory, not VRAM.
+    pub(crate) system_memory: bool,
     pub(crate) at: Instant,
 }
 
@@ -119,9 +167,15 @@ impl VramShortfall {
                 .is_none_or(|free| free >= self.needed_bytes.saturating_add(RETRY_MARGIN_BYTES))
     }
 
-    /// The explanation shown where the image would be.
-    pub(crate) fn describe(&self) -> String {
+    /// The explanation shown where the image `name` would be.
+    pub(crate) fn describe(&self, name: &str) -> String {
         let needed = self.needed_bytes.div_ceil(MIB);
+        if self.system_memory {
+            return format!(
+                "Not enough free memory to show {name}\nIt needs {needed} MiB of RAM.\n\
+                 It loads once enough is released."
+            );
+        }
         let cause = if self.upload_failed {
             format!("The GPU ran out of memory while uploading it ({needed} MiB).")
         } else {
@@ -131,7 +185,8 @@ impl VramShortfall {
             }
         };
         format!(
-            "{cause}\nAnother program, such as image generation, is using the video memory.\n\
+            "Not enough free video memory to show {name}\n{cause}\n\
+             Another program, such as image generation, is using the video memory.\n\
              It loads once enough is released."
         )
     }
@@ -155,7 +210,8 @@ pub(crate) fn take_out_of_memory(gl: &glow::Context) -> bool {
 }
 
 /// Samples the driver's free VRAM on the UI thread, where the GL context is
-/// current. Drivers without a memory query never report pressure.
+/// current. Drivers without a memory query, and renderers without VRAM, never
+/// report pressure.
 #[derive(Default)]
 pub(crate) struct VramMonitor {
     probe: Option<Option<Probe>>,
@@ -183,6 +239,11 @@ impl VramMonitor {
             free_bytes,
             change: self.observe(free_bytes),
         })
+    }
+
+    /// Whether textures live in system memory, known after the first sample.
+    pub(crate) fn uses_system_memory(&self) -> bool {
+        self.probe == Some(Some(Probe::SystemMemory))
     }
 
     fn observe(&mut self, free_bytes: u64) -> Option<PressureChange> {
@@ -215,6 +276,16 @@ mod tests {
     }
 
     #[test]
+    fn only_a_full_dedicated_gpu_is_left_alone_at_launch() {
+        let total = 24 * 1024 * MIB;
+        assert!(is_launch_shortage(0, total));
+        assert!(is_launch_shortage(PRESSURE_ENTER_FREE_BYTES - 1, total));
+        assert!(!is_launch_shortage(PRESSURE_ENTER_FREE_BYTES, total));
+        // An integrated GPU with a small carve-out is always nearly full.
+        assert!(!is_launch_shortage(100 * MIB, 512 * MIB));
+    }
+
+    #[test]
     fn uploads_must_leave_room_for_the_window_buffers() {
         assert!(!upload_would_exhaust(
             100 * MIB,
@@ -234,6 +305,7 @@ mod tests {
             needed_bytes: 256 * MIB,
             free_bytes: Some(100 * MIB),
             upload_failed: false,
+            system_memory: false,
             at,
         };
         let enough = Some(256 * MIB + RETRY_MARGIN_BYTES);
@@ -251,13 +323,12 @@ mod tests {
             needed_bytes: 256 * MIB,
             free_bytes: Some(100 * MIB),
             upload_failed: false,
+            system_memory: false,
             at: Instant::now(),
         };
-        assert!(
-            shortfall
-                .describe()
-                .starts_with("It needs 256 MiB; 100 MiB is free.")
-        );
+        assert!(shortfall.describe("a.jpg").starts_with(
+            "Not enough free video memory to show a.jpg\nIt needs 256 MiB; 100 MiB is free."
+        ));
 
         let failed = VramShortfall {
             upload_failed: true,
@@ -265,9 +336,31 @@ mod tests {
         };
         assert!(
             failed
-                .describe()
-                .starts_with("The GPU ran out of memory while uploading it (256 MiB).")
+                .describe("a.jpg")
+                .contains("\nThe GPU ran out of memory while uploading it (256 MiB).")
         );
+    }
+
+    #[test]
+    fn shortfall_in_system_memory_does_not_blame_the_gpu() {
+        let message = VramShortfall {
+            needed_bytes: 256 * MIB,
+            free_bytes: None,
+            upload_failed: true,
+            system_memory: true,
+            at: Instant::now(),
+        }
+        .describe("a.jpg");
+
+        assert!(message.contains("256 MiB of RAM"));
+        assert!(!message.contains("GPU"));
+        assert!(!message.contains("video memory"));
+    }
+
+    #[test]
+    fn a_renderer_without_vram_is_not_a_full_gpu() {
+        assert_eq!(Probe::from_dedicated_vidmem(0), Probe::SystemMemory);
+        assert_eq!(Probe::from_dedicated_vidmem(24 * 1024 * 1024), Probe::Nvx);
     }
 
     #[test]
