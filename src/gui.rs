@@ -169,6 +169,17 @@ fn request_background_repaint(enabled: &AtomicBool, request_repaint: impl FnOnce
     }
 }
 
+/// Repaint once, when `delay` has passed.
+///
+/// egui wakes up a frame's length before the time asked for. Code that waits for
+/// a point in time would find it not reached yet and ask again, over and over
+/// until it is.
+fn repaint_when_passed(ctx: &egui::Context, delay: Duration) {
+    let early = ctx.input(|input| input.predicted_dt);
+    let early = Duration::try_from_secs_f32(early).unwrap_or_default();
+    ctx.request_repaint_after(delay.saturating_add(early));
+}
+
 fn preview_scale(zoom_mode: ZoomMode, container_size: egui::Vec2, picture_size: egui::Vec2) -> f32 {
     let fit_scale = (container_size.x / picture_size.x).min(container_size.y / picture_size.y);
     match zoom_mode {
@@ -2261,7 +2272,7 @@ impl GuiApp {
         if let Some(settles_in) = settles_in
             && self.window_focused
         {
-            ctx.request_repaint_after(settles_in);
+            repaint_when_passed(ctx, settles_in);
         }
     }
 
@@ -4961,7 +4972,7 @@ impl GuiApp {
                 self.browser_apply_deadline = None;
                 self.apply_browser_selection();
             } else {
-                ctx.request_repaint_after(Duration::from_secs_f64(deadline - now));
+                repaint_when_passed(ctx, Duration::from_secs_f64(deadline - now));
             }
         }
 
@@ -5090,7 +5101,7 @@ impl GuiApp {
             video_progress_overlay_target_visible(now, self.video_progress_overlay_visible_until);
         if progress_overlay_visible && focused {
             let remaining = (self.video_progress_overlay_visible_until - now).max(0.0);
-            ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+            repaint_when_passed(ctx, Duration::from_secs_f64(remaining));
         }
     }
 }
@@ -8166,6 +8177,26 @@ mod tests {
 
     fn repaint_delay(output: &egui::FullOutput) -> Duration {
         output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
+    #[test]
+    fn a_wait_is_over_once_the_repaint_for_it_comes() {
+        let ctx = egui::Context::default();
+        for wait in [1, 10, 17, 150].map(Duration::from_millis) {
+            let run = |waits: bool| {
+                let input = egui::RawInput {
+                    predicted_dt: 1.0 / 60.0,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    if waits {
+                        repaint_when_passed(ctx, wait);
+                    }
+                })
+            };
+            while repaint_delay(&run(false)).is_zero() {}
+            assert_eq!(repaint_delay(&run(true)), wait);
+        }
     }
 
     #[test]
