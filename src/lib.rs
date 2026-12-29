@@ -13,6 +13,7 @@ pub mod embedded_thumb;
 mod gpu_monitor;
 pub mod gui;
 pub mod metadata;
+mod progressive_jpeg;
 pub mod refresh;
 mod rotate;
 pub mod scanner;

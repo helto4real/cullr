@@ -79,6 +79,13 @@ The core safety and privacy invariants are:
   alpha, and EXIF orientation is applied last. Also estimates the peak memory of
   all this, which the workers reserve before they start.
 
+`src/progressive_jpeg.rs`
+: Takes the scans out of a progressive JPEG that a decode at 1/8 does not show,
+  before libjpeg-turbo reads it. The pixels stay the same. At the other scales
+  every scan matters. Only complete, ordinary files are shortened: Huffman
+  coding, 8 bits, grey or three components. If the shortened file fails, the
+  whole one is decoded.
+
 `src/embedded_thumb.rs`
 : Reads the small picture that cameras store in the EXIF data of a JPEG, from the
   header alone. Turns it upright and cuts away the black bars it may have, and

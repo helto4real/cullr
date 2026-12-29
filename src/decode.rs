@@ -1,7 +1,8 @@
 //! Image decoding for the GPU frontend.
 //!
 //! JPEGs use libjpeg-turbo's scaled decode (1/8, 1/4 or 1/2) to skip most of the
-//! IDCT work for large photos; everything else falls back to the `image` crate.
+//! IDCT work for large photos, and at 1/8 leave out the parts of a progressive file
+//! that do not show; everything else falls back to the `image` crate.
 //! What is still larger than asked for is resized with SIMD. The result is
 //! oriented RGBA, ready to upload as a GPU texture.
 
@@ -14,6 +15,7 @@ use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, buffer::ConvertB
 use crate::{
     decode_size::{DecodeSize, capped_dimensions},
     metadata::read_exif_metadata,
+    progressive_jpeg::keep_what_an_eighth_shows,
     rotate::orient,
 };
 
@@ -411,7 +413,8 @@ fn decode_jpeg_scaled(
     if cancelled() {
         return Ok(None);
     }
-    let data = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let read = || std::fs::read(path).with_context(|| format!("failed to read {}", path.display()));
+    let mut data = read()?;
     if cancelled() {
         return Ok(None);
     }
@@ -441,12 +444,23 @@ fn decode_jpeg_scaled(
         height,
         format: turbojpeg::PixelFormat::RGBA,
     };
+    let shortened =
+        factor == turbojpeg::ScalingFactor::ONE_EIGHTH && keep_what_an_eighth_shows(&mut data);
     if cancelled() {
         return Ok(None);
     }
-    decompressor
-        .decompress(&data, image.as_deref_mut())
-        .map_err(|error| anyhow!("turbojpeg decompress failed: {error}"))?;
+    let mut decompressed = decompressor.decompress(&data, image.as_deref_mut());
+    if decompressed.is_err() && shortened {
+        // libjpeg-turbo does not notice every fault of a damaged file, and may
+        // notice another one now. A file it accepts whole must not fail.
+        if cancelled() {
+            return Ok(None);
+        }
+        // Free the memory before the file is read again.
+        drop(data);
+        decompressed = decompressor.decompress(&read()?, image.as_deref_mut());
+    }
+    decompressed.map_err(|error| anyhow!("turbojpeg decompress failed: {error}"))?;
 
     let rgba = image::RgbaImage::from_raw(width as u32, height as u32, image.pixels)
         .context("turbojpeg produced an unexpected buffer size")?;
@@ -486,11 +500,13 @@ fn pick_scaling_factor((width, height): (u32, u32), cap: u32) -> turbojpeg::Scal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::progressive_jpeg::tests::{progressive as progressive_jpeg, with_colours_last};
     use image::{Luma, Rgb, Rgba, imageops::FilterType::Triangle};
     use std::{
         alloc::{GlobalAlloc, Layout, System},
         cell::Cell,
     };
+    use turbojpeg::raw;
 
     #[test]
     fn orienting_after_a_square_capped_resize_gives_the_same_dimensions() {
@@ -711,6 +727,63 @@ mod tests {
     }
 
     #[test]
+    fn a_progressive_jpeg_looks_like_the_same_picture_in_one_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.jpg");
+        let progressive = progressive_jpeg((800, 600), raw::TJSAMP_TJSAMP_420, 80, 0);
+        let baseline = turbojpeg::transform(&Default::default(), &progressive).unwrap();
+        // Decoded at 1/8, 1/4 and 1/2, and whole.
+        for cap in [90, 200, 400, 800] {
+            std::fs::write(&path, &baseline).unwrap();
+            let expected = decode_rgba_capped(&path, cap).unwrap();
+            std::fs::write(&path, &progressive).unwrap();
+            let shown = decode_rgba_capped(&path, cap).unwrap();
+
+            assert!(shown == expected, "at {cap}");
+        }
+    }
+
+    #[test]
+    fn damage_that_does_not_show_at_an_eighth_does_no_harm() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.jpg");
+        let mut jpeg = progressive_jpeg((800, 600), raw::TJSAMP_TJSAMP_420, 80, 0);
+        std::fs::write(&path, &jpeg).unwrap();
+        let expected = decode_rgba_capped(&path, 100).unwrap();
+        // The last scan holds the last bit of the brightness.
+        let end = jpeg.len() - 2;
+        jpeg.splice(end - 500..end, []);
+        std::fs::write(&path, &jpeg).unwrap();
+
+        assert!(decode_rgba_capped(&path, 100).unwrap() == expected);
+    }
+
+    #[test]
+    fn a_damaged_jpeg_that_libjpeg_turbo_accepts_is_not_rejected_when_shortened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.jpg");
+        let jpeg = progressive_jpeg((800, 600), raw::TJSAMP_TJSAMP_420, 80, 7);
+        let jpeg = with_colours_last(&jpeg);
+        std::fs::write(&path, &jpeg).unwrap();
+        let expected = decode_rgba_capped(&path, 100).unwrap();
+        // A stray byte before a restart marker in the last scan. libjpeg-turbo
+        // may complain only when it comes to a segment after that scan.
+        let restart = |at: &usize| jpeg[*at] == 0xFF && matches!(jpeg[at + 1], 0xD0..=0xD7);
+        let accepted = |at| {
+            let damaged = [&jpeg[..at], &[0], &jpeg[at..]].concat();
+            let decoded = turbojpeg::decompress(&damaged, turbojpeg::PixelFormat::RGB);
+            decoded.is_ok().then_some(damaged)
+        };
+        let restarts = (0..jpeg.len() - 1).rev().filter(restart).take(20);
+        let jpeg = restarts.into_iter().find_map(accepted).unwrap();
+        assert!(keep_what_an_eighth_shows(&mut jpeg.clone()));
+        std::fs::write(&path, &jpeg).unwrap();
+
+        // The `image` crate would decode it whole and shrink that.
+        assert!(decode_rgba_capped(&path, 100).unwrap() == expected);
+    }
+
+    #[test]
     fn jpeg_safety_limit_is_a_terminal_decode_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("large.jpg");
@@ -795,6 +868,11 @@ mod tests {
             set_exif_orientation(&path, orientation);
             paths.push(path);
         }
+
+        let path = dir.path().join("progressive.jpg");
+        let jpeg = progressive_jpeg((800, 600), raw::TJSAMP_TJSAMP_444, 95, 0);
+        std::fs::write(&path, jpeg).unwrap();
+        paths.push(path);
 
         let capped = [70, 400, 730, u32::MAX].map(DecodeSize::Capped);
         // Shrunk from the whole picture, decoded to half and to a quarter, and
