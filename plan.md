@@ -68,9 +68,10 @@ The core safety and privacy invariants are:
   marking folder changes so the UI can ignore irrelevant ones.
 
 `src/decode.rs`
-: Decodes images. JPEGs use libjpeg-turbo scaled decoding against an
-  aspect-preserving target; other formats use the `image` crate. EXIF
-  orientation is applied before upload.
+: Decodes images. JPEGs use libjpeg-turbo scaled decoding (1/2, 1/4 or 1/8)
+  that still covers the aspect-preserving target; other formats use the `image`
+  crate. `fast_image_resize` does the rest of the scaling, weighting colours by
+  alpha, and EXIF orientation is applied last.
 
 `src/decode_queue.rs`
 : Holds the prioritised decode jobs and their finished results between the UI

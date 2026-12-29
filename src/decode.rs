@@ -2,12 +2,14 @@
 //!
 //! JPEGs use libjpeg-turbo's scaled decode (1/8, 1/4 or 1/2) to skip most of the
 //! IDCT work for large photos; everything else falls back to the `image` crate.
-//! The result is oriented RGBA, ready to upload as a GPU texture.
+//! What is still larger than asked for is resized with SIMD. The result is
+//! oriented RGBA, ready to upload as a GPU texture.
 
 use std::{path::Path, sync::OnceLock};
 
 use anyhow::{Context, Result, anyhow};
-use image::{DynamicImage, ImageFormat, imageops::FilterType};
+use fast_image_resize::{FilterType, MulDiv, ResizeAlg, ResizeOptions, Resizer};
+use image::{ColorType, DynamicImage, ImageFormat, buffer::ConvertBuffer};
 
 use crate::metadata::{apply_orientation, read_exif_metadata};
 
@@ -210,14 +212,12 @@ fn decode_rgba_capped_with_limit(
     if cancelled() {
         return Ok(None);
     }
-    let Some(SourceImage { mut image, size }) = decode_source(path, cap, limit, cancelled)? else {
+    let Some(SourceImage { image, size }) = decode_source(path, cap, limit, cancelled)? else {
         return Ok(None);
     };
-    if cap != u32::MAX && (image.width() > cap || image.height() > cap) {
-        if cancelled() {
-            return Ok(None);
-        }
-        image = image.resize(cap, cap, FilterType::Triangle);
+    let image = shrink_to_cap(image, cap)?;
+    if cancelled() {
+        return Ok(None);
     }
     // The cap is square, so orienting after the resize gives the same image
     // while rotating far fewer pixels.
@@ -226,10 +226,65 @@ fn decode_rgba_capped_with_limit(
         return Ok(None);
     }
     let decoded = DecodedImage {
-        image: image.to_rgba8(),
+        image: into_rgba8(image),
         source_size: oriented_size(size, orientation),
     };
     Ok((!cancelled()).then_some(decoded))
+}
+
+/// Scale an image down so that neither axis exceeds `cap`.
+fn shrink_to_cap(image: DynamicImage, cap: u32) -> Result<DynamicImage> {
+    let size = (image.width(), image.height());
+    let (width, height) = capped_dimensions(size, cap);
+    if (width, height) == size {
+        return Ok(image);
+    }
+
+    let mut image = if shrinks_as_rgba8(image.color()) {
+        DynamicImage::ImageRgba8(image.into_rgba8())
+    } else {
+        image
+    };
+    let mut resized = DynamicImage::new(width, height, image.color());
+    // Averaging colours weighted by alpha keeps the hidden colour of transparent
+    // pixels out of the edges next to them. Doing it here instead of in the
+    // resizer reuses `image`, where that would allocate a copy.
+    let alpha = image.color().has_alpha().then(MulDiv::new);
+    if let Some(alpha) = &alpha {
+        alpha.multiply_alpha_inplace(&mut image)?;
+    }
+    // This is the triangle filter: it widens with the scale, so every source
+    // pixel counts.
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+        .use_alpha(false);
+    Resizer::new()
+        .resize(&image, &mut resized, &options)
+        .context("failed to resize the image")?;
+    if let Some(alpha) = &alpha {
+        alpha.divide_alpha_inplace(&mut resized)?;
+    }
+    Ok(resized)
+}
+
+/// Whether an image is converted to 8-bit RGBA before it is resized instead of
+/// after. The screen gets 8 bits either way, and resizing 16-bit colour costs
+/// more than converting it. Floats may exceed the range of 8 bits, so they have
+/// to be averaged first.
+fn shrinks_as_rgba8(color: ColorType) -> bool {
+    matches!(color, ColorType::Rgb16 | ColorType::Rgba16)
+}
+
+/// `DynamicImage::into_rgba8`, which is ten times slower for grey images because
+/// it takes them through a colour space conversion that changes nothing.
+fn into_rgba8(image: DynamicImage) -> image::RgbaImage {
+    match image {
+        DynamicImage::ImageLuma8(grey) => grey.convert(),
+        DynamicImage::ImageLumaA8(grey) => grey.convert(),
+        DynamicImage::ImageLuma16(grey) => grey.convert(),
+        DynamicImage::ImageLumaA16(grey) => grey.convert(),
+        image => image.into_rgba8(),
+    }
 }
 
 /// An image as stored, not oriented yet.
@@ -384,20 +439,15 @@ fn pick_scaling_factor((width, height): (u32, u32), cap: u32) -> turbojpeg::Scal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{Luma, Rgb, Rgba, imageops::FilterType::Triangle};
 
     #[test]
     fn orienting_after_a_square_capped_resize_gives_the_same_dimensions() {
         let image = DynamicImage::ImageRgb8(image::RgbImage::new(301, 97));
         for orientation in 1..=8 {
-            let before = apply_orientation(image.clone(), Some(orientation)).resize(
-                64,
-                64,
-                FilterType::Triangle,
-            );
-            let after = apply_orientation(
-                image.resize(64, 64, FilterType::Triangle),
-                Some(orientation),
-            );
+            let before =
+                apply_orientation(image.clone(), Some(orientation)).resize(64, 64, Triangle);
+            let after = apply_orientation(image.resize(64, 64, Triangle), Some(orientation));
             assert_eq!(
                 (before.width(), before.height()),
                 (after.width(), after.height()),
@@ -438,6 +488,90 @@ mod tests {
         let rgba = decode_rgba_capped(&path, 512).unwrap();
 
         assert_eq!((rgba.width(), rgba.height()), (32, 16));
+    }
+
+    #[test]
+    fn shrinking_matches_the_triangle_filter_of_the_image_crate() {
+        for (width, height) in [(301, 200), (200, 301), (256, 3)] {
+            let image = image::ImageBuffer::from_fn(width, height, |x, y| Rgb(picture(x, y)));
+            let image = DynamicImage::ImageRgb16(image);
+            for image in [
+                DynamicImage::ImageLuma8(image.to_luma8()),
+                DynamicImage::ImageLumaA8(image.to_luma_alpha8()),
+                DynamicImage::ImageRgb8(image.to_rgb8()),
+                DynamicImage::ImageRgba8(image.to_rgba8()),
+                DynamicImage::ImageLuma16(image.to_luma16()),
+                DynamicImage::ImageLumaA16(image.to_luma_alpha16()),
+                DynamicImage::ImageRgba16(image.to_rgba16()),
+                DynamicImage::ImageRgb32F(image.to_rgb32f()),
+                DynamicImage::ImageRgba32F(image.to_rgba32f()),
+                image,
+            ] {
+                for cap in [255, 166, 32, 1] {
+                    let color = image.color();
+                    let expected = image.resize(cap, cap, Triangle).to_rgba8();
+                    let actual = into_rgba8(shrink_to_cap(image.clone(), cap).unwrap());
+
+                    assert_eq!(actual.dimensions(), expected.dimensions());
+                    // One step for each time a colour is rounded.
+                    let difference = largest_difference(&actual, &expected);
+                    assert!(
+                        difference <= 2,
+                        "{color:?} {width}x{height} at {cap}: {difference}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grey_images_convert_like_in_the_image_crate() {
+        let grey = image::ImageBuffer::from_fn(256, 256, |x, y| Luma([(x * 256 + y) as u16]));
+        let grey = DynamicImage::ImageLuma16(grey);
+        for image in [
+            DynamicImage::ImageLuma8(grey.to_luma8()),
+            DynamicImage::ImageLumaA8(grey.to_luma_alpha8()),
+            DynamicImage::ImageLumaA16(grey.to_luma_alpha16()),
+            grey,
+        ] {
+            assert!(into_rgba8(image.clone()) == image.to_rgba8());
+        }
+    }
+
+    #[test]
+    fn floats_beyond_white_are_averaged_before_they_are_clipped() {
+        // Half of the pixels are four times as bright as white, so their average
+        // is white. Clipped first, it would be grey.
+        let image = image::Rgb32FImage::from_fn(64, 64, |x, y| {
+            Rgb([if (x + y) % 2 == 0 { 4.0 } else { 0.0 }; 3])
+        });
+
+        let shrunk = into_rgba8(shrink_to_cap(DynamicImage::ImageRgb32F(image), 8).unwrap());
+
+        assert_eq!(shrunk.get_pixel(4, 4), &Rgba([255; 4]));
+    }
+
+    #[test]
+    fn transparent_pixels_do_not_colour_their_neighbours() {
+        // Opaque red next to transparent green.
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(300, 100, |x, _| {
+            Rgba(if x < 149 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 255, 0, 0]
+            })
+        }));
+        for image in [DynamicImage::ImageRgba16(image.to_rgba16()), image] {
+            let shrunk = into_rgba8(shrink_to_cap(image, 70).unwrap());
+
+            let mut blended = 0;
+            for Rgba([red, green, blue, alpha]) in shrunk.pixels() {
+                assert_eq!((*green, *blue), (0, 0));
+                assert!(*alpha == 0 || *red >= 250, "red {red} at alpha {alpha}");
+                blended += usize::from((1..255).contains(alpha));
+            }
+            assert!(blended > 0, "the edge must fall inside a pixel");
+        }
     }
 
     #[test]
@@ -637,66 +771,23 @@ mod tests {
             .encode_image(&image)
             .unwrap();
     }
-}
 
-#[cfg(test)]
-mod bench {
-    use super::*;
-    use std::time::Instant;
-
-    #[test]
-    #[ignore = "benchmark: cargo test --release decode::bench -- --ignored --nocapture"]
-    fn bench_png_thumbnail() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("big.png");
-        let image = image::RgbImage::from_fn(2048, 2048, |x, y| {
-            image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x ^ y) % 239) as u8])
-        });
-        image.save(&path).unwrap();
-        let median = |mut times: Vec<std::time::Duration>| {
-            times.sort();
-            times[times.len() / 2]
+    /// Smooth areas, sharp edges and fine detail, in 16 bits per channel.
+    fn picture(x: u32, y: u32) -> [u16; 3] {
+        let edge = if (x / 37 + y / 23).is_multiple_of(2) {
+            0
+        } else {
+            30_000
         };
-        let thumb = (0..7)
-            .map(|_| {
-                let start = Instant::now();
-                decode_rgba_capped(&path, 320).unwrap();
-                start.elapsed()
-            })
-            .collect();
-        let decode_only = (0..7)
-            .map(|_| {
-                let start = Instant::now();
-                image::ImageReader::open(&path)
-                    .unwrap()
-                    .with_guessed_format()
-                    .unwrap()
-                    .decode()
-                    .unwrap();
-                start.elapsed()
-            })
-            .collect();
-        let decoded = image::open(&path).unwrap();
-        let resize = (0..7)
-            .map(|_| {
-                let start = Instant::now();
-                std::hint::black_box(decoded.resize(320, 320, FilterType::Triangle));
-                start.elapsed()
-            })
-            .collect();
-        let area = (0..7)
-            .map(|_| {
-                let start = Instant::now();
-                std::hint::black_box(decoded.thumbnail(320, 320));
-                start.elapsed()
-            })
-            .collect();
-        eprintln!(
-            "2048x2048 PNG thumbnail: {:?} (decode {:?}, triangle resize {:?}, area resize {:?})",
-            median(thumb),
-            median(decode_only),
-            median(resize),
-            median(area)
-        );
+        [
+            (x * 90 % 65_536) as u16,
+            (y * 40 % 35_000 + edge) as u16,
+            ((x * 7919 + y * 104_729) % 65_536) as u16,
+        ]
+    }
+
+    fn largest_difference(a: &image::RgbaImage, b: &image::RgbaImage) -> u8 {
+        let pairs = a.as_raw().iter().zip(b.as_raw());
+        pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
     }
 }

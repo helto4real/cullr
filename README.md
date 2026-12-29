@@ -17,7 +17,7 @@ an explicit confirmation step.
 - Decodes images on worker threads and uploads them as GPU textures, so the
   window can resize without re-decoding every frame.
 - Uses libjpeg-turbo scaled decode for large JPEG previews, with other formats
-  decoded through the Rust `image` crate.
+  decoded through the Rust `image` crate, and scales both to size with SIMD.
 - Uses linked FFmpeg libraries for video thumbnails and playback.
 - Keeps preview and thumbnail data in memory; it does not write image cache
   files into the input directory.

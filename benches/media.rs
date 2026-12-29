@@ -24,10 +24,12 @@
 //!
 //! `--save` replaces only the cases that ran, so both runs end up in `before`.
 //!
-//! The cases that resize a large image (`jpeg-*@3840`, `png-2048x2048@1920` and
-//! `webp-2048x2048@1920`) have two speeds up to 1.8x apart even on a pinned core.
-//! A run may show only one of them, probably depending on the memory pages it
-//! gets. Run them several times on each side before believing a difference.
+//! In revisions that resize with the `image` crate, the cases that resize a large
+//! image (`jpeg-*@3840`, `png-2048x2048@1920` and `webp-2048x2048@1920`) have two
+//! speeds up to 1.8x apart even on a pinned core. A run may show only one of
+//! them, probably depending on the memory pages it gets. Run them several times
+//! on each side before believing a difference. Without that resize, only
+//! `jpeg-*@3840` still varies, by up to 1.3x.
 //!
 //! Results go to stdout and everything else to stderr, where the audio library
 //! writes a line per played clip; `2>/dev/null` hides it.

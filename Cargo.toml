@@ -19,6 +19,9 @@ eframe = "0.31"
 image = { version = "0.25", default-features = true }
 # libjpeg-turbo bindings: SIMD + scaled (1/8..1/1) decode for fast JPEG previews.
 turbojpeg = "1"
+# SIMD resizing, detected at run time. Without rayon, because the decode workers
+# already use every core.
+fast_image_resize = { version = "5.5", features = ["image"] }
 ffmpeg-next = { version = "8.1.0", default-features = true }
 # Image clipboard writes run on a worker thread, with Wayland data-control
 # support so copied images reach native Wayland apps.
