@@ -499,8 +499,15 @@ fn run_decode(
             video::decode_first_frame_rgba_reserving(&key.path, job.cap, cancelled, |bytes| {
                 Ok(budget.acquire_cancellable(bytes.clamp(1, budget.capacity), cancelled)?)
             })
-            // The video decoder does not report the size of its source.
-            .map(|decoded| decoded.map(|(image, permit)| (image, None, permit)))
+            .map(|decoded| {
+                decoded.map(
+                    |video::FirstFrame {
+                         image,
+                         source_size,
+                         permit,
+                     }| (image, Some(source_size), permit),
+                )
+            })
         }
     };
     if cancelled() {
