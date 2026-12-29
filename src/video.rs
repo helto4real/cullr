@@ -1,6 +1,7 @@
 use std::{
     num::NonZero,
     path::{Path, PathBuf},
+    ptr::null_mut,
     slice,
     sync::{
         Arc, Mutex,
@@ -699,11 +700,97 @@ fn scale_video_frame(setup: &mut VideoSetup, decoded: &frame::Video) -> Result<R
 }
 
 fn scale_color_frame(setup: &mut VideoSetup, decoded: &frame::Video) -> Result<egui::ColorImage> {
+    // Rotation needs a second image anyway, and swscale does not premultiply
+    // alpha as egui expects, so both keep the path through an `RgbaImage`.
+    if setup.rotation == VideoRotation::None && !has_alpha(decoded.format()) {
+        return scale_opaque_color_frame(&mut setup.scaler, decoded);
+    }
     let image = scale_video_frame(setup, decoded)?;
     Ok(egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
         image.as_raw(),
     ))
+}
+
+/// Whether pixels of this format may be translucent. Palettes carry alpha too.
+fn has_alpha(format: Pixel) -> bool {
+    let flags = ffmpeg::ffi::AV_PIX_FMT_FLAG_ALPHA | ffmpeg::ffi::AV_PIX_FMT_FLAG_PAL;
+    format.descriptor().is_none_or(|descriptor| {
+        // SAFETY: descriptors point into FFmpeg's static format table.
+        let format_flags = unsafe { (*descriptor.as_ptr()).flags };
+        format_flags & flags as u64 != 0
+    })
+}
+
+/// swscale's SIMD works on whole blocks of pixels, and older versions can
+/// leave out the last partial block of a row when the stride has no room for
+/// it. Rows are therefore padded to 32 bytes, as in FFmpeg's own frames.
+const SCALE_STRIDE_PIXELS: usize = 8;
+/// Room after the last row for a SIMD store that runs past it.
+const SCALE_TAIL_PIXELS: usize = 64;
+
+/// Scale a frame without alpha straight into egui's pixels: opaque RGBA is
+/// already premultiplied, so no copy or conversion has to follow.
+fn scale_opaque_color_frame(
+    scaler: &mut ScaleContext,
+    decoded: &frame::Video,
+) -> Result<egui::ColorImage> {
+    let input = *scaler.input();
+    if (decoded.format(), decoded.width(), decoded.height())
+        != (input.format, input.width, input.height)
+    {
+        return Err(ffmpeg::Error::InputChanged.into());
+    }
+    let (width, height) = (
+        scaler.output().width as usize,
+        scaler.output().height as usize,
+    );
+    checked_rgba_buffer_len(width, height)?;
+    let stride = width.next_multiple_of(SCALE_STRIDE_PIXELS);
+    let mut pixels = vec![egui::Color32::BLACK; stride * height + SCALE_TAIL_PIXELS];
+    let row_bytes = i32::try_from(stride * size_of::<egui::Color32>())?;
+
+    // SAFETY: the scaler and the frame are valid, and the frame has the format
+    // and size the scaler reads. The scaler writes `height` rows of
+    // `row_bytes` to the first plane only, as RGBA is packed; `pixels` holds
+    // them all plus the tail, and any bytes are a valid Color32.
+    let rows = unsafe {
+        let source = decoded.as_ptr();
+        let planes = [
+            pixels.as_mut_ptr().cast::<u8>(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        ];
+        let strides = [row_bytes, 0, 0, 0];
+        ffmpeg::ffi::sws_scale(
+            scaler.as_mut_ptr(),
+            (*source).data.as_ptr().cast(),
+            (*source).linesize.as_ptr(),
+            0,
+            input.height as i32,
+            planes.as_ptr(),
+            strides.as_ptr(),
+        )
+    };
+    if rows < 0 {
+        return Err(ffmpeg::Error::from(rows)).context("failed to convert video frame");
+    }
+    if rows as usize != height {
+        return Err(anyhow!("FFmpeg converted {rows} of {height} video rows"));
+    }
+
+    if stride != width {
+        for row in 1..height {
+            let start = row * stride;
+            pixels.copy_within(start..start + width, row * width);
+        }
+    }
+    pixels.truncate(width * height);
+    Ok(egui::ColorImage {
+        size: [width, height],
+        pixels,
+    })
 }
 
 fn receive_scaled_video_frame(setup: &mut VideoSetup) -> Result<Option<VideoFrame>> {
@@ -1110,6 +1197,117 @@ mod tests {
         assert_eq!(threads, playback_decode_threads(available));
         assert_eq!(single.len(), 25);
         assert!(single == threaded);
+    }
+
+    /// A frame of repeatable noise, so any misplaced pixel shows.
+    fn noise_frame(format: Pixel, width: u32, height: u32) -> frame::Video {
+        let mut frame = frame::Video::new(format, width, height);
+        let mut state = 1_u32;
+        for plane in 0..frame.planes() {
+            for byte in frame.data_mut(plane) {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = (state >> 24) as u8;
+            }
+        }
+        frame
+    }
+
+    fn color_image_through_rgba(
+        setup: &mut VideoSetup,
+        decoded: &frame::Video,
+    ) -> egui::ColorImage {
+        let image = scale_video_frame(setup, decoded).unwrap();
+        egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        )
+    }
+
+    #[test]
+    fn frames_convert_to_the_same_pixels_as_through_an_rgba_image() {
+        ffmpeg::init().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = test_clip(
+            temp.path(),
+            "any.mp4",
+            "color=s=16x16:d=0.1",
+            &["-c:v", "mpeg4"],
+        );
+        let mut input = format::input(&path).unwrap();
+        let mut setup = open_video_setup(&mut input, u32::MAX, DecodePurpose::Playback).unwrap();
+        let mut check = |format, rotation, (width, height), (out_width, out_height)| {
+            setup.rotation = rotation;
+            setup.scaler = ScaleContext::get(
+                format,
+                width,
+                height,
+                Pixel::RGBA,
+                out_width,
+                out_height,
+                ScaleFlags::BILINEAR,
+            )
+            .unwrap();
+            let decoded = noise_frame(format, width, height);
+            let expected = color_image_through_rgba(&mut setup, &decoded);
+            let image = scale_color_frame(&mut setup, &decoded).unwrap();
+            assert_eq!(image.size, expected.size);
+            assert!(
+                image.pixels == expected.pixels,
+                "{format:?} {rotation:?} {width}x{height} to {out_width}x{out_height}"
+            );
+        };
+
+        // Odd widths end in a partial SIMD block.
+        for format in [
+            Pixel::YUV420P,
+            Pixel::YUV422P,
+            Pixel::YUV420P10LE,
+            Pixel::NV12,
+            Pixel::RGB24,
+        ] {
+            for width in 16..=50 {
+                check(format, VideoRotation::None, (width, 18), (width, 18));
+                check(format, VideoRotation::None, (64, 36), (width, 21));
+            }
+        }
+        for format in [Pixel::YUVA420P, Pixel::BGRA, Pixel::PAL8] {
+            check(format, VideoRotation::None, (33, 18), (33, 18));
+            check(format, VideoRotation::None, (64, 36), (33, 21));
+        }
+        for rotation in [
+            VideoRotation::Clockwise90,
+            VideoRotation::HalfTurn,
+            VideoRotation::CounterClockwise90,
+        ] {
+            check(Pixel::YUV420P, rotation, (33, 18), (33, 18));
+        }
+    }
+
+    #[test]
+    fn a_frame_that_changed_size_is_an_error_not_a_stray_read() {
+        ffmpeg::init().unwrap();
+        let mut scaler = ScaleContext::get(
+            Pixel::YUV420P,
+            64,
+            36,
+            Pixel::RGBA,
+            64,
+            36,
+            ScaleFlags::BILINEAR,
+        )
+        .unwrap();
+        let smaller = noise_frame(Pixel::YUV420P, 32, 18);
+        assert!(scale_opaque_color_frame(&mut scaler, &smaller).is_err());
+    }
+
+    #[test]
+    fn formats_that_can_be_translucent_are_recognised() {
+        for format in [Pixel::YUVA420P, Pixel::RGBA, Pixel::PAL8] {
+            assert!(has_alpha(format), "{format:?}");
+        }
+        for format in [Pixel::YUV420P, Pixel::YUV420P10LE, Pixel::RGB24] {
+            assert!(!has_alpha(format), "{format:?}");
+        }
     }
 
     #[test]
