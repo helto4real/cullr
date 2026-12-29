@@ -49,7 +49,7 @@ fn decode_memory_limit_for(physical_memory_bytes: Option<u64>) -> usize {
 }
 
 #[cfg(unix)]
-fn physical_memory_bytes() -> Option<u64> {
+pub(crate) fn physical_memory_bytes() -> Option<u64> {
     // SAFETY: sysconf has no preconditions; it only reads system configuration.
     let (pages, page_size) = unsafe {
         (
@@ -63,7 +63,7 @@ fn physical_memory_bytes() -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn physical_memory_bytes() -> Option<u64> {
+pub(crate) fn physical_memory_bytes() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
     // SAFETY: MEMORYSTATUSEX is plain old data, so all-zero bytes are valid.
@@ -75,7 +75,7 @@ fn physical_memory_bytes() -> Option<u64> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn physical_memory_bytes() -> Option<u64> {
+pub(crate) fn physical_memory_bytes() -> Option<u64> {
     None
 }
 

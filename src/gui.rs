@@ -37,12 +37,10 @@ use crate::{
     },
     cli::{Cli, CliViewMode, RenderMode},
     clipboard::{FilePaster, ImageClipboard, ImageCopyResult, PasteResult, system_image_writer},
-    decode::{
-        DecodedImage, decode_memory_limit, decode_rgba_cancellable,
-        estimated_color_image_decode_bytes,
-    },
+    decode::{DecodedImage, decode_memory_limit},
     decode_budget::{DecodeMemoryBudget, DecodeMemoryPermit},
-    decode_queue::{DecodeQueue, Work},
+    decode_media::decode_media,
+    decode_queue::{Claim, DecodeQueue, Work},
     decode_size::{DecodeSize, Pane, capped_dimensions},
     delete,
     draw_controller::DrawController,
@@ -59,6 +57,7 @@ use crate::{
         AppState, BrowserEntry, BrowserEntryKind, BrowserPaneFocus, BrowserState, MediaEntry,
         MediaKind, MediaMode, SortMode, ViewMode, ZoomMode,
     },
+    thumb_store::{self, Thumb, ThumbStore},
     video,
     vram::{self, PressureChange, VramMonitor, VramReading, VramShortfall},
     watcher::{ChangedPath, MediaWatcher, WatchMessage, WatchPath, WatchStatus, path_is_within},
@@ -279,6 +278,8 @@ struct DecodeService {
     /// the queue alone. `None` once a result was collected or work cancelled:
     /// the same list may then mean something new.
     submitted: Option<Vec<(TexKey, DecodeJob)>>,
+    /// Thumbnails decoded before, for when their textures are gone.
+    thumbs: Arc<ThumbStore<TexKey>>,
     memory_budget: Arc<DecodeMemoryBudget>,
     repaint: Arc<Mutex<video::RepaintSignal>>,
 }
@@ -291,33 +292,19 @@ impl DecodeService {
         let urgent = std::iter::repeat_n(Work::Urgent, urgent_worker_count(threads));
         for work in any.chain(urgent) {
             let queue = Arc::clone(&service.queue);
+            let thumbs = Arc::clone(&service.thumbs);
             let memory_budget = Arc::clone(&service.memory_budget);
             let suspended = Arc::clone(&suspended);
             let repaint = Arc::clone(&service.repaint);
             thread::spawn(move || {
                 while let Some(claim) = queue.take(work) {
-                    let cancelled = || suspended.load(Ordering::Acquire) || claim.is_cancelled();
-                    if cancelled() {
-                        continue;
-                    }
-                    let Some(result) = catch_decode_panic(claim.job, || {
-                        run_decode(&claim.key, &claim.job, &memory_budget, &cancelled)
-                    }) else {
-                        continue;
-                    };
-                    tracing::debug!(
-                        path = %claim.key.path.display(),
-                        size = ?claim.job.size,
-                        texture = ?result.picture.as_ref().ok().map(|picture| picture.pixels.size),
-                        "decoded"
-                    );
-                    if claim.finish(result) && !suspended.load(Ordering::Acquire) {
+                    work_on(claim, &thumbs, &memory_budget, &suspended, || {
                         let signal = repaint
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
                         signal();
-                    }
+                    });
                 }
             });
         }
@@ -330,6 +317,7 @@ impl DecodeService {
                 job.is_urgent
             })),
             submitted: None,
+            thumbs: Arc::new(ThumbStore::new(thumb_store::memory_limit())),
             memory_budget: DecodeMemoryBudget::new(decode_memory_limit()),
             repaint: Arc::new(Mutex::new(Arc::new(|| {}))),
         }
@@ -407,80 +395,123 @@ fn same_file(left: &MediaEntry, right: &MediaEntry) -> bool {
     left.path == right.path && same_scanned_file(left, right)
 }
 
+/// Do one job for the UI, and call `signal` when its result is there.
+fn work_on(
+    claim: Claim<TexKey, DecodeJob, DecodeResult>,
+    thumbs: &ThumbStore<TexKey>,
+    budget: &Arc<DecodeMemoryBudget>,
+    suspended: &AtomicBool,
+    signal: impl FnOnce(),
+) {
+    let cancelled = || suspended.load(Ordering::Acquire) || claim.is_cancelled();
+    if cancelled() {
+        return;
+    }
+    let mut decoded = None;
+    let Some(result) = catch_decode_panic(claim.job, || {
+        if let Some(result) = stored_thumbnail(&claim.key, &claim.job, thumbs) {
+            return Some(result);
+        }
+        let (result, image) = run_decode(&claim.key, &claim.job, budget, &cancelled)?;
+        decoded = image;
+        Some(result)
+    }) else {
+        return;
+    };
+    tracing::debug!(
+        path = %claim.key.path.display(),
+        size = ?claim.job.size,
+        texture = ?result.picture.as_ref().ok().map(|picture| picture.pixels.size),
+        stored = decoded.is_none(),
+        "decoded"
+    );
+    let key = claim.key.clone();
+    let has_failed = result.picture.is_err();
+    if claim.finish(result) && !suspended.load(Ordering::Acquire) {
+        signal();
+    }
+    if key.variant != Variant::Thumb {
+        return;
+    }
+    // Only now, so that the user does not wait for it.
+    if has_failed {
+        thumbs.give_up(&key);
+    } else if let Some(DecodedImage { image, source_size }) = decoded {
+        match Thumb::pack(&image, source_size) {
+            Ok(thumb) => thumbs.insert(&key, thumb),
+            Err(error) => tracing::warn!(%error, "cannot keep a thumbnail"),
+        }
+    }
+}
+
+/// The result of a job for a thumbnail that is kept in memory.
+fn stored_thumbnail(
+    key: &TexKey,
+    job: &DecodeJob,
+    thumbs: &ThumbStore<TexKey>,
+) -> Option<DecodeResult> {
+    if key.variant != Variant::Thumb {
+        return None;
+    }
+    let thumb = thumbs.get(key)?;
+    let image = thumb.unpack().ok()?;
+    Some(DecodeResult {
+        job: *job,
+        picture: Ok(DecodedPicture {
+            pixels: color_image_from_rgba(&image),
+            source_size: thumb.source_size(),
+        }),
+        _memory_permit: None,
+    })
+}
+
 /// Decode one request under the shared memory budget, returning the image
-/// (or error) with the permit that stays reserved until it is uploaded.
-/// `None` means the work was cancelled.
+/// (or error) with the permit that stays reserved until it is uploaded, and
+/// what was decoded, unless that failed. `None` means the work was cancelled.
 fn run_decode(
     key: &TexKey,
     job: &DecodeJob,
     budget: &Arc<DecodeMemoryBudget>,
     cancelled: &impl Fn() -> bool,
-) -> Option<DecodeResult> {
-    let failed = |error: String| {
-        Some(DecodeResult {
-            job: *job,
-            picture: Err(error),
-            _memory_permit: None,
-        })
+) -> Option<(DecodeResult, Option<DecodedImage>)> {
+    let reserve = |bytes: usize| {
+        // A video larger than the whole budget decodes alone rather than failing.
+        let bytes = if key.media_kind.is_video() {
+            bytes.clamp(1, budget.capacity())
+        } else {
+            bytes
+        };
+        Ok(budget.acquire_cancellable(bytes, cancelled)?)
     };
-    let decoded = match &key.media_kind {
-        MediaKind::Image(_) => {
-            let reservation = match estimated_color_image_decode_bytes(&key.path, job.size) {
-                Ok(reservation) => reservation,
-                Err(error) => return failed(format!("{error:#}")),
-            };
-            if cancelled() {
-                return None;
-            }
-            let permit = match budget.acquire_cancellable(reservation, cancelled) {
-                Ok(Some(permit)) => permit,
-                Ok(None) => return None,
-                Err(error) => return failed(error.to_string()),
-            };
-            if cancelled() {
-                return None;
-            }
-            decode_rgba_cancellable(&key.path, job.size, cancelled).map(|decoded| {
-                decoded.map(|DecodedImage { image, source_size }| (image, source_size, permit))
-            })
-        }
-        // FFmpeg may retain a native-resolution source frame while producing
-        // the scaled RGBA frame, so the reservation covers the stream's native
-        // frames, which are known only once it is open. A stream larger than
-        // the whole budget decodes alone rather than failing.
-        MediaKind::Video(_) => {
-            video::decode_first_frame_rgba_reserving(&key.path, job.size, cancelled, |bytes| {
-                Ok(budget.acquire_cancellable(bytes.clamp(1, budget.capacity()), cancelled)?)
-            })
-            .map(|decoded| {
-                decoded.map(
-                    |video::FirstFrame {
-                         image,
-                         source_size,
-                         permit,
-                     }| (image, source_size, permit),
-                )
-            })
-        }
-    };
+    let decoded = decode_media(&key.path, &key.media_kind, job.size, cancelled, reserve);
     if cancelled() {
         return None;
     }
     match decoded {
-        Ok(Some((image, source_size, permit))) => Some(DecodeResult {
-            job: *job,
-            picture: Ok(DecodedPicture {
-                pixels: color_image_from_rgba(image),
-                source_size,
-            }),
-            _memory_permit: Some(permit),
-        }),
+        Ok(Some((decoded, permit))) => Some((
+            DecodeResult {
+                job: *job,
+                picture: Ok(DecodedPicture {
+                    pixels: color_image_from_rgba(&decoded.image),
+                    source_size: decoded.source_size,
+                }),
+                _memory_permit: Some(permit),
+            },
+            Some(decoded),
+        )),
         Ok(None) => None,
-        Err(error) => failed(format!("{error:#}")),
+        Err(error) => Some((
+            DecodeResult {
+                job: *job,
+                picture: Err(format!("{error:#}")),
+                _memory_permit: None,
+            },
+            None,
+        )),
     }
 }
 
-fn color_image_from_rgba(image: image::RgbaImage) -> egui::ColorImage {
+fn color_image_from_rgba(image: &image::RgbaImage) -> egui::ColorImage {
     let size = [image.width() as usize, image.height() as usize];
     egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw())
 }
@@ -691,6 +722,9 @@ struct GuiApp {
     uploaded_last_frame: Vec<(TexKey, u64)>,
     failed: HashMap<TexKey, String>,
     decode_generation: u64,
+    /// The entries were added to, removed or put in another order since the
+    /// thumbnail store last heard of them.
+    thumb_view_is_stale: bool,
     locale: Option<String>,
     dry_run: bool,
     status: String,
@@ -1003,6 +1037,7 @@ impl GuiApp {
             uploaded_last_frame: Vec::new(),
             failed: HashMap::new(),
             decode_generation: 0,
+            thumb_view_is_stale: true,
             locale,
             dry_run,
             status,
@@ -1185,6 +1220,7 @@ impl GuiApp {
                 self.state.sort_mode = mode;
                 self.state
                     .set_entries_preserving_current(entries, current.clone());
+                self.thumb_view_is_stale = true;
                 if sorter::is_time_sort(mode) {
                     self.time_sort_refinement = Some(generation);
                 }
@@ -1507,6 +1543,7 @@ impl GuiApp {
         cleared_queue: usize,
     ) {
         self.view_complete = false;
+        self.decoder.thumbs.leave_view();
         let root = match self.media_refresh_scope() {
             MediaRefreshScope::Directory(options) => Some(options),
             MediaRefreshScope::SelectedFiles { .. } => None,
@@ -1662,6 +1699,7 @@ impl GuiApp {
             }
         }
         self.view_complete = true;
+        self.thumb_view_is_stale = true;
         if let Some(root) = self.scanned_tree.root.clone() {
             self.set_scanned_tree(root, scan.directories.into_iter().collect(), false);
         }
@@ -1805,6 +1843,7 @@ impl GuiApp {
                 .copied()
                 .unwrap_or(usize::MAX)
         });
+        self.thumb_view_is_stale = true;
         self.reselect(current);
         self.status = "sorted by EXIF capture time".to_owned();
     }
@@ -2201,13 +2240,43 @@ impl GuiApp {
             .settles_in(ctx.input(|input| input.time))
             .filter(|_| self.state.mode == ViewMode::Preview);
         let wanted = self.wanted_decodes(settles_in.is_none());
+        let is_waiting = !wanted.is_empty();
         self.decoder.request(wanted);
+        self.guide_thumb_store(is_waiting);
         // Nothing else wakes the window when the user lets go of its edge.
         if let Some(settles_in) = settles_in
             && self.window_focused
         {
             repaint_when_passed(ctx, settles_in);
         }
+    }
+
+    /// Tell the thumbnail store what the user looks at. Its background work has
+    /// to wait while the user does.
+    fn guide_thumb_store(&mut self, is_waiting: bool) {
+        // While a scan runs, files come in all the time and their order is not
+        // final. What is on screen is decoded and stored all the same.
+        if self.view_complete && std::mem::take(&mut self.thumb_view_is_stale) {
+            let entries = self.state.entries.iter();
+            let keys = entries
+                .map(|entry| TexKey::for_entry(entry, Variant::Thumb, self.decode_generation));
+            self.decoder.thumbs.set_view(keys.collect());
+        }
+        let shown = match self.state.mode {
+            ViewMode::Grid => {
+                let rows = &self.last_visible_rows;
+                rows.start * self.grid_cols..rows.end * self.grid_cols
+            }
+            // Where the grid will open.
+            ViewMode::Preview | ViewMode::DeleteQueueGrid => {
+                self.state.current_index..self.state.current_index + 1
+            }
+        };
+        let may_fill = self.view_complete
+            && !is_waiting
+            && !self.preview_work_is_suspended()
+            && !self.active_video_is_playing();
+        self.decoder.thumbs.look_at(shown, may_fill);
     }
 
     /// How large to decode a variant for the current view.
@@ -3673,6 +3742,7 @@ impl GuiApp {
         let updated = reconciliation.updated;
         self.state
             .set_entries_preserving_current(reconciliation.entries, previous_path);
+        self.thumb_view_is_stale = true;
         if let Some(current_path) = self.state.current_path() {
             self.deferred_preview_prefetch.remove(&current_path);
         }
@@ -3716,6 +3786,7 @@ impl GuiApp {
         self.stop_active_video();
         self.state.confirm_delete = false;
         let report = delete::delete_queued(&mut self.state, self.dry_run);
+        self.thumb_view_is_stale = true;
         if !report.dry_run
             && let Some(scan) = self.scan_view_mut()
         {
@@ -6284,7 +6355,7 @@ mod tests {
                 let decode = |variant: Variant, size: DecodeSize| {
                     let key = TexKey::for_entry(&entry, variant, 0);
                     let job = DecodeJob { size, ..WHOLE };
-                    let result = run_decode(&key, &job, &budget, &|| false).unwrap();
+                    let result = run_decode(&key, &job, &budget, &|| false).unwrap().0;
                     (key, result.picture.unwrap(), size)
                 };
                 let shown = |pane| DecodeSize::Shown { pane, cap: 2048 };
@@ -6566,8 +6637,9 @@ mod tests {
                         window_frame(&mut app, &ctx, window, 1.0, time);
                         if let Some(claim) = queue.try_take() {
                             let budget = &app.decoder.memory_budget;
-                            let result =
-                                run_decode(&claim.key, &claim.job, budget, &|| false).unwrap();
+                            let result = run_decode(&claim.key, &claim.job, budget, &|| false)
+                                .unwrap()
+                                .0;
                             assert!(claim.finish(result));
                             decodes += 1;
                         }
@@ -6846,6 +6918,7 @@ mod tests {
 
             let picture = run_decode(&key, &job, &budget, &|| false)
                 .unwrap()
+                .0
                 .picture
                 .unwrap();
 
@@ -7101,7 +7174,7 @@ mod tests {
         let claim = queue.try_take().unwrap();
         assert_eq!(claim.key.variant, Variant::Original);
         let budget = &app.decoder.memory_budget;
-        let result = run_decode(&claim.key, &claim.job, budget, &|| false).unwrap();
+        let (result, _) = run_decode(&claim.key, &claim.job, budget, &|| false).unwrap();
 
         assert_eq!(result.picture.unwrap().pixels.size, [100, 67]);
     }
@@ -7737,6 +7810,120 @@ mod tests {
         let above = (rows.start - GRID_PREFETCH_ROWS..rows.start).rev();
         let expected: Vec<_> = rows.chain(above).chain(below).collect();
         assert_eq!(pending, expected, "scrolling up");
+    }
+
+    /// Do the most important job as a worker would.
+    fn work(app: &GuiApp) -> Option<TexKey> {
+        let claim = app.decoder.queue.try_take()?;
+        let key = claim.key.clone();
+        let decoder = &app.decoder;
+        let running = AtomicBool::new(false);
+        work_on(
+            claim,
+            &decoder.thumbs,
+            &decoder.memory_budget,
+            &running,
+            || {},
+        );
+        Some(key)
+    }
+
+    #[test]
+    fn thumbnails_without_a_texture_return_from_memory() {
+        let temp = tempdir().unwrap();
+        let photo = temp.path().join("photo.jpg");
+        image::RgbImage::new(800, 600).save(&photo).unwrap();
+        let logo = temp.path().join("logo.png");
+        let transparent = image::Rgba([200, 100, 50, 128]);
+        image::RgbaImage::from_pixel(640, 480, transparent)
+            .save(&logo)
+            .unwrap();
+        let entries = [photo.clone(), logo.clone()]
+            .map(|path| media_entry(path, MediaKind::Image(ImageKind::Jpeg), 0));
+        let mut app = GuiApp::new(
+            app_state(entries.into(), 0),
+            None,
+            true,
+            false,
+            PathBuf::new(),
+        );
+        app.state.mode = ViewMode::Grid;
+        controlled_decode_queue(&mut app);
+        let ctx = egui::Context::default();
+        let show_all = |app: &mut GuiApp| {
+            let mut pictures = Vec::new();
+            app.thumbs = TextureCache::new(THUMB_CACHE_ENTRIES, THUMB_CACHE_BYTES);
+            frame_output(app, &ctx, true, 0.0);
+            while let Some(key) = work(app) {
+                let output = frame_output(app, &ctx, true, 0.0);
+                let cached = app.thumbs.get(&key).unwrap();
+                let (_, delta) = output
+                    .textures_delta
+                    .set
+                    .iter()
+                    .find(|(id, _)| *id == cached.handle.id())
+                    .unwrap();
+                let egui::ImageData::Color(pixels) = &delta.image else {
+                    panic!("not a picture");
+                };
+                pictures.push((key, cached.source_size, pixels.size, pixels.pixels[0]));
+            }
+            pictures
+        };
+
+        let decoded = show_all(&mut app);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!((decoded[0].1, decoded[0].2), ((800, 600), [320, 240]));
+        assert!(!decoded[1].3.is_opaque());
+
+        // Nothing is read again.
+        fs::remove_file(photo).unwrap();
+        fs::remove_file(logo).unwrap();
+        assert!(show_all(&mut app) == decoded);
+        assert!(app.failed.is_empty());
+    }
+
+    #[test]
+    fn stored_thumbnails_leave_with_their_files() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["a.jpg", "b.jpg", "c.jpg", "d.jpg"] {
+            touch(&root.join(name));
+        }
+        let mut app = app_for_browser_tests(&root);
+        app.dry_run = false;
+        app.rescan();
+        finish_reads(&mut app);
+        controlled_decode_queue(&mut app);
+        let ctx = egui::Context::default();
+        let progress = |app: &mut GuiApp| {
+            frame_output(app, &ctx, true, 0.0);
+            app.decoder.thumbs.progress()
+        };
+        app.thumb_view_is_stale = true;
+        assert_eq!(progress(&mut app), (4, 0));
+        for entry in &app.state.entries {
+            let key = TexKey::for_entry(entry, Variant::Thumb, 0);
+            let thumb = Thumb::pack(&image::RgbaImage::new(1, 1), (1, 1)).unwrap();
+            app.decoder.thumbs.insert(&key, thumb);
+        }
+
+        app.state.delete_queue.insert(root.join("a.jpg"));
+        app.confirm_delete();
+        assert_eq!(progress(&mut app), (3, 3));
+
+        fs::write(root.join("b.jpg"), b"replaced by something else").unwrap();
+        app.reconcile_live_media();
+        assert_eq!(progress(&mut app), (3, 2));
+
+        fs::write(root.join("c.jpg"), b"replaced as well").unwrap();
+        app.rescan();
+        finish_reads(&mut app);
+        assert_eq!(
+            progress(&mut app),
+            (3, 1),
+            "an unchanged file keeps its own"
+        );
     }
 
     #[test]
