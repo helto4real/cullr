@@ -68,6 +68,50 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+  fedora:
+    name: Fedora
+    runs-on: ubuntu-22.04
+    container: fedora:latest
+
+    steps:
+      # The packages the RPM of a release is built with. FFmpeg from Fedora
+      # leaves out some codecs, x264 among them.
+      - name: Install native dependencies
+        run: |
+          dnf -y install \
+            alsa-lib-devel \
+            clang \
+            cmake \
+            curl \
+            ffmpeg-free \
+            ffmpeg-free-devel \
+            file \
+            gcc \
+            gcc-c++ \
+            git \
+            libjpeg-turbo-devel \
+            libX11-devel \
+            libxkbcommon-devel \
+            make \
+            mesa-libGL-devel \
+            nasm \
+            pkgconf-pkg-config \
+            systemd-devel \
+            vulkan-loader-devel \
+            wayland-devel
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
   windows:
     name: Windows
     runs-on: windows-latest
