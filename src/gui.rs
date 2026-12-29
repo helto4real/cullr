@@ -35,7 +35,8 @@ use crate::{
     cli::{Cli, CliViewMode},
     clipboard::{FilePaster, ImageClipboard, ImageCopyResult, PasteResult, system_image_writer},
     decode::{
-        decode_memory_limit, decode_rgba_capped_cancellable, estimated_color_image_decode_bytes,
+        DecodedImage, capped_dimensions, decode_memory_limit, decode_rgba_capped_cancellable,
+        estimated_color_image_decode_bytes,
     },
     decode_queue::DecodeQueue,
     delete,
@@ -197,6 +198,12 @@ impl Variant {
             Variant::Thumb => THUMB_CAP,
         }
     }
+
+    /// Longest edge to decode at: the cap, bounded by the GPU's largest
+    /// texture so actual-size images can always be uploaded.
+    fn decode_cap(self, max_texture_side: u32) -> u32 {
+        self.cap().min(max_texture_side.max(1))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -227,14 +234,15 @@ struct DecodeJob {
     /// Where the entry was in the view when requested; checked first when
     /// the result arrives, so matching it to the view is usually O(1).
     index: usize,
-    /// Longest edge to decode at: the variant cap, bounded by the GPU's
-    /// largest texture so actual-size images can always be uploaded.
+    /// See `Variant::decode_cap`.
     cap: u32,
 }
 
 struct DecodeResult {
     index: usize,
     image: std::result::Result<egui::ColorImage, String>,
+    /// See `CachedTexture::source_size`.
+    source_size: Option<(u32, u32)>,
     _memory_permit: Option<DecodeMemoryPermit>,
 }
 
@@ -421,6 +429,7 @@ fn catch_decode_panic(
         Some(DecodeResult {
             index,
             image: Err("the decoder crashed".to_owned()),
+            source_size: None,
             _memory_permit: None,
         })
     })
@@ -454,6 +463,7 @@ fn run_decode(
         Some(DecodeResult {
             index: job.index,
             image: Err(error),
+            source_size: None,
             _memory_permit: None,
         })
     };
@@ -474,8 +484,10 @@ fn run_decode(
             if cancelled() {
                 return None;
             }
-            decode_rgba_capped_cancellable(&key.path, job.cap, cancelled)
-                .map(|image| image.map(|image| (image, permit)))
+            decode_rgba_capped_cancellable(&key.path, job.cap, cancelled).map(|decoded| {
+                decoded
+                    .map(|DecodedImage { image, source_size }| (image, Some(source_size), permit))
+            })
         }
         // FFmpeg may retain a native-resolution source frame while producing
         // the scaled RGBA frame, so the reservation covers the stream's native
@@ -485,14 +497,21 @@ fn run_decode(
             video::decode_first_frame_rgba_reserving(&key.path, job.cap, cancelled, |bytes| {
                 Ok(budget.acquire_cancellable(bytes.clamp(1, budget.capacity), cancelled)?)
             })
+            // The video decoder does not report the size of its source.
+            .map(|decoded| decoded.map(|(image, permit)| (image, None, permit)))
         }
     };
     if cancelled() {
         return None;
     }
     match decoded {
-        Ok(Some((image, permit))) => Some(DecodeResult {
+        Ok(Some((image, source_size, permit))) => Some(DecodeResult {
             index: job.index,
+            // Anything smaller than the cap was not scaled down.
+            source_size: source_size.or_else(|| {
+                let (width, height) = image.dimensions();
+                (width.max(height) < job.cap).then_some((width, height))
+            }),
             image: Ok(color_image_from_rgba(image)),
             _memory_permit: Some(permit),
         }),
@@ -568,8 +587,17 @@ fn preview_decode_allowed(
     index == current || !deferred_preview_prefetch.contains(path)
 }
 
+#[derive(Clone)]
+struct CachedTexture {
+    handle: egui::TextureHandle,
+    /// Size of the whole picture as displayed, before it was scaled down to
+    /// this texture. Tells how large another variant of it will be. `None`
+    /// if the decoder did not say.
+    source_size: Option<(u32, u32)>,
+}
+
 struct TextureCache {
-    entries: LruCache<TexKey, egui::TextureHandle>,
+    entries: LruCache<TexKey, CachedTexture>,
     resident_bytes: usize,
     max_bytes: usize,
     default_max_bytes: usize,
@@ -597,10 +625,10 @@ impl TextureCache {
     }
 
     fn remove(&mut self, key: &TexKey) {
-        if let Some(handle) = self.entries.pop(key) {
+        if let Some(removed) = self.entries.pop(key) {
             self.resident_bytes = self
                 .resident_bytes
-                .saturating_sub(texture_byte_len(&handle));
+                .saturating_sub(texture_byte_len(&removed.handle));
         }
     }
 
@@ -614,18 +642,22 @@ impl TextureCache {
         self.entries.contains(key)
     }
 
-    fn get(&mut self, key: &TexKey) -> Option<&egui::TextureHandle> {
+    fn get(&mut self, key: &TexKey) -> Option<&CachedTexture> {
         self.entries.get(key)
     }
 
-    fn put(&mut self, key: TexKey, handle: egui::TextureHandle) {
+    fn put(&mut self, key: TexKey, handle: egui::TextureHandle, source_size: Option<(u32, u32)>) {
         self.resident_bytes = self
             .resident_bytes
             .saturating_add(texture_byte_len(&handle));
-        if let Some((_key, replaced)) = self.entries.push(key, handle) {
+        let cached = CachedTexture {
+            handle,
+            source_size,
+        };
+        if let Some((_key, replaced)) = self.entries.push(key, cached) {
             self.resident_bytes = self
                 .resident_bytes
-                .saturating_sub(texture_byte_len(&replaced));
+                .saturating_sub(texture_byte_len(&replaced.handle));
         }
         self.evict_to_budget();
     }
@@ -637,7 +669,7 @@ impl TextureCache {
             };
             self.resident_bytes = self
                 .resident_bytes
-                .saturating_sub(texture_byte_len(&evicted));
+                .saturating_sub(texture_byte_len(&evicted.handle));
         }
     }
 }
@@ -2178,7 +2210,7 @@ impl GuiApp {
             ViewMode::Preview => (self.preview_variant(), self.wanted_previews()),
             ViewMode::Grid | ViewMode::DeleteQueueGrid => (Variant::Thumb, self.wanted_cells()),
         };
-        let cap = variant.cap().min(self.max_texture_side.max(1));
+        let cap = variant.decode_cap(self.max_texture_side);
         let mut wanted = Vec::with_capacity(indices.len());
         // Least important first, so cached textures end up most recently used
         // in order of importance: the cache then evicts what is no longer
@@ -2322,7 +2354,8 @@ impl GuiApp {
                         color,
                         egui::TextureOptions::LINEAR,
                     );
-                    self.textures(key.variant).put(key, handle);
+                    self.textures(key.variant)
+                        .put(key, handle, result.source_size);
                 }
                 Err(error) => {
                     self.failed.insert(key, error);
@@ -4126,17 +4159,36 @@ impl GuiApp {
         let name = entry.display_name.clone();
         let progress = self.active_video_progress_for(&entry.path);
 
-        if let Some(handle) = self
+        let ready = self
             .active_video_for(&entry.path)
             .and_then(|active| active.texture.as_ref())
             .cloned()
-            .or_else(|| self.previews.get(&key).cloned())
-        {
+            .or_else(|| self.previews.get(&key).map(|cached| cached.handle.clone()))
+            .map(|handle| {
+                let size = handle.size_vec2();
+                (handle, Some(size))
+            });
+        let explained = self.vram_failed.contains_key(&key) || self.failed.contains_key(&key);
+        let picture = if ready.is_none() && !explained {
+            self.preview_placeholder(&key)
+        } else {
+            ready
+        };
+
+        if let Some((handle, size)) = picture {
             let (container_rect, _response) =
                 ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
-            let tex = handle.size_vec2();
-            let scale = preview_scale(self.state.zoom_mode, container_rect.size(), tex);
-            let draw = tex * scale;
+            let draw = match size {
+                Some(size) => {
+                    size * preview_scale(self.state.zoom_mode, container_rect.size(), size)
+                }
+                // Scaled down from an unknown size: most likely large enough
+                // to fill the view.
+                None => {
+                    let size = handle.size_vec2();
+                    size * preview_scale(ZoomMode::Fit, container_rect.size(), size)
+                }
+            };
             self.preview_pan.limit = if self.state.zoom_mode == ZoomMode::OriginalPixels {
                 ((draw - container_rect.size()) * 0.5).max(egui::Vec2::ZERO)
             } else {
@@ -4186,6 +4238,33 @@ impl GuiApp {
                 ui.label(format!("Loading {name}…"));
             });
         }
+    }
+
+    /// The best cached texture to show while the preview `key` is decoded,
+    /// with the size that preview will have, so that it is drawn exactly where
+    /// the preview will be. The size is `None` if it cannot be told.
+    fn preview_placeholder(
+        &mut self,
+        key: &TexKey,
+    ) -> Option<(egui::TextureHandle, Option<egui::Vec2>)> {
+        let cap = key.variant.decode_cap(self.max_texture_side);
+        [Variant::Original, Variant::Fit, Variant::Thumb]
+            .into_iter()
+            .filter(|variant| *variant != key.variant)
+            .find_map(|variant| {
+                let other = TexKey {
+                    variant,
+                    ..key.clone()
+                };
+                self.textures(variant).get(&other).cloned()
+            })
+            .map(|cached| {
+                let size = cached.source_size.map(|source_size| {
+                    let (width, height) = capped_dimensions(source_size, cap);
+                    egui::vec2(width as f32, height as f32)
+                });
+                (cached.handle, size)
+            })
     }
 
     /// An empty view says so, unless media is still being looked for.
@@ -4384,7 +4463,7 @@ impl GuiApp {
             .active_video_for(&path)
             .and_then(|active| active.texture.as_ref())
             .cloned()
-            .or_else(|| self.thumbs.get(&key).cloned())
+            .or_else(|| self.thumbs.get(&key).map(|cached| cached.handle.clone()))
         {
             let tex = handle.size_vec2();
             let scale = ((CELL - 8.0) / tex.x).min((CELL - 8.0) / tex.y);
@@ -5692,7 +5771,7 @@ mod tests {
         for entry in &app.state.entries {
             for variant in [Variant::Original, Variant::Fit] {
                 app.previews
-                    .put(TexKey::for_entry(entry, variant, 0), texture.clone());
+                    .put(TexKey::for_entry(entry, variant, 0), texture.clone(), None);
             }
         }
         app
@@ -5899,6 +5978,256 @@ mod tests {
         }
     }
 
+    /// Where the media pane drew a picture, and the texture it used.
+    fn drawn_picture(output: &egui::FullOutput) -> Option<(egui::TextureId, egui::Rect)> {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                    Some((mesh.texture_id, mesh.calc_bounds()))
+                }
+                _ => None,
+            })
+    }
+
+    fn draws_text(output: &egui::FullOutput, text: &str) -> bool {
+        output.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) => shape.galley.text().contains(text),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn a_placeholder_is_drawn_exactly_where_the_final_preview_will_be() {
+        let temp = tempdir().unwrap();
+        // Larger than the largest texture, larger than the window, between
+        // the thumbnail and the window, rounded, and smaller than a thumbnail.
+        let sizes = [(2600, 300), (1500, 900), (601, 400), (333, 1021), (120, 90)];
+        for (number, (width, height)) in sizes.into_iter().enumerate() {
+            for extension in ["png", "jpg"] {
+                let path = temp.path().join(format!("{number}.{extension}"));
+                image::RgbImage::new(width, height).save(&path).unwrap();
+                let entry = media_entry(path, MediaKind::Image(ImageKind::Png), 0);
+                let budget = DecodeMemoryBudget::new(decode_memory_limit());
+                let decode = |variant: Variant| {
+                    let key = TexKey::for_entry(&entry, variant, 0);
+                    let cap = variant.decode_cap(2048);
+                    let job = DecodeJob { index: 0, cap };
+                    let result = run_decode(&key, &job, &budget, &|| false).unwrap();
+                    (key, result.image.unwrap().size, result.source_size)
+                };
+                let decodes = [Variant::Thumb, Variant::Fit, Variant::Original].map(decode);
+                for (zoom, variants) in [
+                    (ZoomMode::Fit, [Variant::Thumb, Variant::Original]),
+                    (
+                        ZoomMode::OriginalPixelsMaxWindow,
+                        [Variant::Thumb, Variant::Original],
+                    ),
+                    (ZoomMode::OriginalPixels, [Variant::Thumb, Variant::Fit]),
+                ] {
+                    for placeholder in variants {
+                        let mut app = GuiApp::new(
+                            app_state(vec![entry.clone()], 0),
+                            None,
+                            true,
+                            false,
+                            PathBuf::new(),
+                        );
+                        app.state.mode = ViewMode::Preview;
+                        app.state.zoom_mode = zoom;
+                        controlled_decode_queue(&mut app);
+                        let ctx = egui::Context::default();
+                        let mut time = 0.0;
+                        let mut show = |variant: Variant| {
+                            let (key, size, source_size) = decodes
+                                .iter()
+                                .find(|(key, ..)| key.variant == variant)
+                                .unwrap();
+                            let result = DecodeResult {
+                                source_size: *source_size,
+                                ..decoded(0, *size)
+                            };
+                            app.decoder.queue.complete(key.clone(), result);
+                            time += 1.0;
+                            let output = frame_output(&mut app, &ctx, true, time);
+                            assert_eq!(app.max_texture_side, 2048);
+                            drawn_picture(&output).unwrap()
+                        };
+
+                        let (placeholder_id, before) = show(placeholder);
+                        let final_variant = match zoom {
+                            ZoomMode::OriginalPixels => Variant::Original,
+                            _ => Variant::Fit,
+                        };
+                        let (final_id, after) = show(final_variant);
+
+                        assert_ne!(placeholder_id, final_id);
+                        // Only a scaled-down JPEG may be a pixel off, spread
+                        // over two edges.
+                        let tolerance = if extension == "jpg" && width > 2048 {
+                            0.5
+                        } else {
+                            0.0
+                        };
+                        assert!(
+                            (before.min - after.min).abs().max_elem() <= tolerance
+                                && (before.max - after.max).abs().max_elem() <= tolerance,
+                            "{width}x{height} {extension}, {zoom:?} from {placeholder:?}: \
+                             {before:?} became {after:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn panning_a_placeholder_has_the_final_limits_and_survives_the_swap() {
+        let ctx = egui::Context::default();
+        let mut app = pan_test_app(&ctx, [1000, 800]);
+        let key = TexKey::for_entry(&app.state.entries[0], Variant::Original, 0);
+        let original = app.previews.get(&key).unwrap().handle.clone();
+        let thumb = ctx.load_texture(
+            "thumb",
+            egui::ColorImage::new([320, 256], egui::Color32::WHITE),
+            egui::TextureOptions::default(),
+        );
+        app.previews.entries.clear();
+        app.thumbs.put(
+            TexKey {
+                variant: Variant::Thumb,
+                ..key.clone()
+            },
+            thumb,
+            Some((1000, 800)),
+        );
+        let size = egui::vec2(600.0, 400.0);
+        let modifiers = egui::Modifiers::CTRL | egui::Modifiers::ALT;
+        let origin = egui::pos2(300.0, 200.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        pan_frame(&mut app, &ctx, vec![], modifiers, size);
+        let limit = app.preview_pan.limit;
+        assert!(limit.x > 200.0 && limit.y > 200.0);
+        pan_frame(
+            &mut app,
+            &ctx,
+            vec![key_press(egui::Key::H)],
+            modifiers,
+            size,
+        );
+        // A drag that starts on the placeholder ends on the final preview.
+        let none = egui::Modifiers::NONE;
+        pan_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(origin), button(origin, true)],
+            none,
+            size,
+        );
+        let half = origin + egui::vec2(20.0, 30.0);
+        let moved = vec![egui::Event::PointerMoved(half)];
+        pan_frame(&mut app, &ctx, moved, none, size);
+        assert_eq!(app.preview_pan.offset, egui::vec2(100.0, 30.0));
+
+        app.previews.put(key, original, Some((1000, 800)));
+        pan_frame(&mut app, &ctx, vec![], none, size);
+        assert_eq!(app.preview_pan.offset, egui::vec2(100.0, 30.0));
+        assert_eq!(app.preview_pan.limit, limit);
+        let end = half + egui::vec2(-40.0, 5.0);
+        let moved = vec![egui::Event::PointerMoved(end)];
+        pan_frame(&mut app, &ctx, moved, none, size);
+        assert_eq!(app.preview_pan.offset, egui::vec2(60.0, 35.0));
+    }
+
+    #[test]
+    fn a_placeholder_of_unknown_size_fills_the_view() {
+        for zoom in [
+            ZoomMode::Fit,
+            ZoomMode::OriginalPixels,
+            ZoomMode::OriginalPixelsMaxWindow,
+        ] {
+            let (mut app, queue, ctx) = many_images_app(1, 0, ViewMode::Preview);
+            app.state.zoom_mode = zoom;
+            let key = TexKey::for_entry(&app.state.entries[0], Variant::Thumb, 0);
+            queue.complete(key, decoded(0, [320, 180]));
+
+            let output = frame_output(&mut app, &ctx, true, 0.0);
+
+            let (_, rect) = drawn_picture(&output).unwrap();
+            assert!(rect.width() > 1200.0, "{zoom:?}: {rect:?}");
+            assert!((rect.aspect_ratio() - 16.0 / 9.0).abs() < 0.01);
+            assert_eq!(app.preview_pan.limit, egui::Vec2::ZERO);
+        }
+    }
+
+    #[test]
+    fn a_video_frame_below_the_cap_tells_its_own_source_size() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("small.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi"])
+            .args(["-i", "color=c=blue:s=64x32:d=0.2", "-frames:v", "2"])
+            .args(["-pix_fmt", "yuv420p", "-y"])
+            .arg(&path)
+            .status()
+            .expect("FFmpeg is required for the video tests");
+        assert!(status.success(), "FFmpeg failed to generate the test video");
+        let entry = media_entry(path, MediaKind::Video(VideoKind::Mp4), 0);
+        let key = TexKey::for_entry(&entry, Variant::Thumb, 0);
+        let job = DecodeJob {
+            index: 0,
+            cap: THUMB_CAP,
+        };
+        let budget = DecodeMemoryBudget::new(64 * 1024 * 1024);
+
+        let result = run_decode(&key, &job, &budget, &|| false).unwrap();
+
+        assert_eq!(result.image.unwrap().size, [64, 32]);
+        assert_eq!(result.source_size, Some((64, 32)));
+    }
+
+    #[test]
+    fn a_placeholder_gives_way_to_errors_and_needs_a_cached_texture() {
+        let (mut app, queue, ctx) = many_images_app(1, 0, ViewMode::Preview);
+        let output = frame_output(&mut app, &ctx, true, 0.0);
+        assert!(drawn_picture(&output).is_none());
+        assert!(draws_text(&output, "Loading 000.jpg…"));
+
+        let thumb = TexKey::for_entry(&app.state.entries[0], Variant::Thumb, 0);
+        queue.complete(thumb, decoded(0, [320, 180]));
+        let output = frame_output(&mut app, &ctx, true, 1.0);
+        assert!(drawn_picture(&output).is_some());
+        assert!(!draws_text(&output, "Loading"));
+
+        let key = fit_key(&app, 0);
+        app.failed.insert(key.clone(), "synthetic error".to_owned());
+        let output = frame_output(&mut app, &ctx, true, 2.0);
+        assert!(drawn_picture(&output).is_none());
+        assert!(draws_text(&output, "synthetic error"));
+
+        app.failed.clear();
+        app.vram_failed.insert(
+            key,
+            VramShortfall {
+                needed_bytes: 1,
+                free_bytes: Some(0),
+                upload_failed: false,
+                system_memory: false,
+                at: Instant::now(),
+            },
+        );
+        let output = frame_output(&mut app, &ctx, true, 3.0);
+        assert!(drawn_picture(&output).is_none());
+        assert!(draws_text(&output, "Not enough free video memory"));
+    }
+
     #[test]
     fn slow_frames_are_reported_with_their_slowest_phases_first() {
         let phases = [
@@ -6052,8 +6381,8 @@ mod tests {
             )
         };
 
-        cache.put(key("first.png"), texture("first"));
-        cache.put(key("second.png"), texture("second"));
+        cache.put(key("first.png"), texture("first"), None);
+        cache.put(key("second.png"), texture("second"), None);
 
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.resident_bytes, 16);
@@ -6081,8 +6410,8 @@ mod tests {
             )
         };
 
-        cache.put(key("first.png"), texture("capacity-first"));
-        cache.put(key("second.png"), texture("capacity-second"));
+        cache.put(key("first.png"), texture("capacity-first"), None);
+        cache.put(key("second.png"), texture("capacity-second"), None);
 
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.resident_bytes, 16);
@@ -6549,6 +6878,7 @@ mod tests {
         DecodeResult {
             index,
             image: Ok(egui::ColorImage::new(size, egui::Color32::WHITE)),
+            source_size: None,
             _memory_permit: None,
         }
     }
@@ -6761,7 +7091,7 @@ mod tests {
             )
         };
         for name in ["a.png", "b.png", "c.png"] {
-            cache.put(key(name), texture(name));
+            cache.put(key(name), texture(name), None);
         }
         cache.get(&key("a.png"));
 
@@ -6773,7 +7103,7 @@ mod tests {
 
         cache.restore_default_budget();
         for name in ["b.png", "c.png"] {
-            cache.put(key(name), texture(name));
+            cache.put(key(name), texture(name), None);
         }
         assert_eq!(cache.entries.len(), 3);
         assert_eq!(cache.max_bytes, 1024);
@@ -9269,8 +9599,11 @@ mod tests {
             egui::TextureOptions::default(),
         );
         for entry in &app.state.entries {
-            app.thumbs
-                .put(TexKey::for_entry(entry, Variant::Thumb, 0), texture.clone());
+            app.thumbs.put(
+                TexKey::for_entry(entry, Variant::Thumb, 0),
+                texture.clone(),
+                None,
+            );
         }
         fs::write(&changed, b"replacement content").unwrap();
 

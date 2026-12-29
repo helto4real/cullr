@@ -165,7 +165,7 @@ impl ImageClipboard {
                         &superseded,
                     ) {
                         Ok(Some(_)) | Ok(None) if superseded() => continue,
-                        Ok(Some(image)) => writer(&image)
+                        Ok(Some(decode::DecodedImage { image, .. })) => writer(&image)
                             .map(|()| image.dimensions())
                             .map_err(|error| format!("{error:#}")),
                         Ok(None) => continue,

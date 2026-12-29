@@ -152,20 +152,37 @@ fn checked_decode_reservation(parts: [usize; 3], limit: usize) -> Result<usize> 
         .ok_or_else(|| DecodeSafetyLimit { limit }.into())
 }
 
+/// An image decoded for display.
+#[derive(Debug)]
+pub(crate) struct DecodedImage {
+    pub(crate) image: image::RgbaImage,
+    /// Size of the oriented image before it was scaled down to the cap.
+    pub(crate) source_size: (u32, u32),
+}
+
+/// Size of the texture a `source_size` image gives when decoded at `cap`. A
+/// scaled-down JPEG may differ by a pixel, because it is rounded twice.
+pub(crate) fn capped_dimensions((width, height): (u32, u32), cap: u32) -> (u32, u32) {
+    contained_dimensions(width as usize, height as usize, cap, cap)
+}
+
 /// Decode an image to oriented RGBA for display, capped so neither axis exceeds
 /// `cap` pixels (use `u32::MAX` for native resolution). JPEGs decode straight
 /// down via libjpeg-turbo; other formats decode fully and are then downscaled to
 /// the cap. EXIF orientation is read here so callers need no pre-enriched data.
 pub fn decode_rgba_capped(path: &Path, cap: u32) -> Result<image::RgbaImage> {
-    decode_rgba_capped_cancellable(path, cap, &|| false)
-        .map(|image| image.expect("decode with cancellation disabled cannot be cancelled"))
+    decode_rgba_capped_cancellable(path, cap, &|| false).map(|decoded| {
+        decoded
+            .expect("decode with cancellation disabled cannot be cancelled")
+            .image
+    })
 }
 
 pub(crate) fn decode_rgba_capped_cancellable(
     path: &Path,
     cap: u32,
     cancelled: &impl Fn() -> bool,
-) -> Result<Option<image::RgbaImage>> {
+) -> Result<Option<DecodedImage>> {
     decode_rgba_capped_with_limit(path, cap, decode_memory_limit(), cancelled)
 }
 
@@ -174,7 +191,7 @@ fn decode_rgba_capped_with_limit(
     cap: u32,
     limit: usize,
     cancelled: &impl Fn() -> bool,
-) -> Result<Option<image::RgbaImage>> {
+) -> Result<Option<DecodedImage>> {
     if cancelled() {
         return Ok(None);
     }
@@ -188,8 +205,11 @@ fn decode_rgba_capped_with_limit(
     if cancelled() {
         return Ok(None);
     }
-    let Some((mut image, pending_orientation)) =
-        decode_at_most(path, cap, cap, orientation, limit, cancelled)?
+    let Some(SourceImage {
+        mut image,
+        pending_orientation,
+        size: source_size,
+    }) = decode_at_most(path, cap, cap, orientation, limit, cancelled)?
     else {
         return Ok(None);
     };
@@ -206,13 +226,21 @@ fn decode_rgba_capped_with_limit(
         return Ok(None);
     }
     let image = image.to_rgba8();
-    Ok((!cancelled()).then_some(image))
+    Ok((!cancelled()).then_some(DecodedImage { image, source_size }))
+}
+
+#[derive(Debug)]
+struct SourceImage {
+    image: DynamicImage,
+    /// The orientation still to be applied: none for a JPEG, which is
+    /// oriented while it is decoded.
+    pending_orientation: Option<u16>,
+    /// Full size once oriented, however far the JPEG decode scaled it down.
+    size: (u32, u32),
 }
 
 /// Decode to an image no smaller than `max_width`x`max_height` while doing as
-/// little work as possible (scaled JPEG decode when applicable). Returns the
-/// orientation still to be applied: none for a JPEG, which is oriented while
-/// it is decoded, and `orientation` for everything else.
+/// little work as possible (scaled JPEG decode when applicable).
 fn decode_at_most(
     path: &Path,
     max_width: u32,
@@ -220,7 +248,7 @@ fn decode_at_most(
     orientation: Option<u16>,
     limit: usize,
     cancelled: &impl Fn() -> bool,
-) -> Result<Option<(DynamicImage, Option<u16>)>> {
+) -> Result<Option<SourceImage>> {
     if cancelled() {
         return Ok(None);
     }
@@ -236,7 +264,7 @@ fn decode_at_most(
 
     if matches!(reader.format(), Some(ImageFormat::Jpeg)) {
         match decode_jpeg_scaled(path, max_width, max_height, orientation, limit, cancelled) {
-            Ok(Some(image)) => return Ok(Some((image, None))),
+            Ok(Some(image)) => return Ok(Some(image)),
             Ok(None) => return Ok(None),
             Err(error) => {
                 if error.downcast_ref::<DecodeSafetyLimit>().is_some() {
@@ -260,12 +288,25 @@ fn decode_at_most(
     if cancelled() {
         return Ok(None);
     }
-    Ok(Some((image, orientation)))
+    let size = oriented_size(image.width(), image.height(), orientation);
+    Ok(Some(SourceImage {
+        image,
+        pending_orientation: orientation,
+        size,
+    }))
 }
 
 /// EXIF orientations 5..=8 rotate the image by 90°, swapping its display axes.
 fn swaps_axes(orientation: Option<u16>) -> bool {
     matches!(orientation, Some(5..=8))
+}
+
+fn oriented_size(width: u32, height: u32, orientation: Option<u16>) -> (u32, u32) {
+    if swaps_axes(orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    }
 }
 
 fn decode_jpeg_scaled(
@@ -275,7 +316,7 @@ fn decode_jpeg_scaled(
     orientation: Option<u16>,
     limit: usize,
     cancelled: &impl Fn() -> bool,
-) -> Result<Option<DynamicImage>> {
+) -> Result<Option<SourceImage>> {
     if cancelled() {
         return Ok(None);
     }
@@ -333,10 +374,11 @@ fn decode_jpeg_scaled(
     if cancelled() {
         return Ok(None);
     }
-    Ok(Some(apply_orientation(
-        DynamicImage::ImageRgba8(rgba),
-        orientation,
-    )))
+    Ok(Some(SourceImage {
+        image: apply_orientation(DynamicImage::ImageRgba8(rgba), orientation),
+        pending_orientation: None,
+        size: oriented_size(header.width as u32, header.height as u32, orientation),
+    }))
 }
 
 fn contained_dimensions(
@@ -528,6 +570,57 @@ mod tests {
     fn reports_physical_memory() {
         assert!(physical_memory_bytes().is_some_and(|bytes| bytes > 0));
         assert!(decode_memory_limit() >= MIN_DECODE_MEMORY_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn reports_the_oriented_uncapped_size_and_predicts_every_capped_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for (width, height) in [(400, 300), (401, 299), (133, 411), (40, 30)] {
+            for orientation in [1, 6] {
+                let jpeg = dir.path().join("image.jpg");
+                write_jpeg(&jpeg, width, height);
+                set_exif_orientation(&jpeg, orientation);
+                let png = dir.path().join("image.png");
+                image::RgbImage::new(width, height).save(&png).unwrap();
+
+                // A PNG written here has no EXIF, so it is not rotated.
+                for (path, source_size, tolerance) in [
+                    (
+                        &jpeg,
+                        oriented_size(width, height, Some(orientation.into())),
+                        1,
+                    ),
+                    (&png, (width, height), 0),
+                ] {
+                    for cap in [64, 150, 370, u32::MAX] {
+                        let decoded = decode_rgba_capped_cancellable(path, cap, &|| false)
+                            .unwrap()
+                            .unwrap();
+
+                        assert_eq!(decoded.source_size, source_size);
+                        let predicted = capped_dimensions(source_size, cap);
+                        let actual = decoded.image.dimensions();
+                        // Only a scaled-down JPEG is rounded twice.
+                        let tolerance = if actual == source_size { 0 } else { tolerance };
+                        assert!(
+                            predicted.0.abs_diff(actual.0) <= tolerance
+                                && predicted.1.abs_diff(actual.1) <= tolerance,
+                            "{source_size:?} at {cap}: {predicted:?} but got {actual:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Insert an EXIF segment that holds only an orientation tag.
+    fn set_exif_orientation(path: &Path, orientation: u8) {
+        let mut segment = b"\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01".to_vec();
+        segment.extend_from_slice(b"\x01\x12\0\x03\0\0\0\x01\0");
+        segment.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0]);
+        let mut jpeg = std::fs::read(path).unwrap();
+        jpeg.splice(2..2, segment);
+        std::fs::write(path, jpeg).unwrap();
     }
 
     fn write_jpeg(path: &Path, width: u32, height: u32) {

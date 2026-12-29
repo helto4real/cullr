@@ -106,6 +106,11 @@ many as the preview cache holds beside the shown one, without wrapping around th
 ends of the list. Original-pixel mode decodes only the current entry because a
 single source image can already be hundreds of megabytes.
 
+While the wanted preview variant is decoded, the best other texture of the same
+file is drawn in its place. Every cached texture carries the picture's full
+display size, from which the size of the final texture follows, so the picture
+does not move or resize when it is replaced and panning carries on.
+
 Video playback uses a small bounded event channel. If rendering falls behind,
 superseded frames are dropped while terminal metadata, error, and ended events
 remain reliable. This keeps playback near the current timeline instead of

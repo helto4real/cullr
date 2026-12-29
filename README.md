@@ -285,7 +285,9 @@ remain available. Existing textures and the paused video's frame remain visible.
 
 What is on screen is decoded first: the shown preview before its neighbours, and
 visible grid cells before the rows around them, favouring the direction you move
-or scroll in. Moving on drops queued decodes that are no longer needed.
+or scroll in. Moving on drops queued decodes that are no longer needed. Until a
+preview is ready, its thumbnail or another cached version is shown in its place,
+at the size the preview will have.
 
 Decode results and new video frames request repaint when ready. Waiting for work
 does not continuously redraw the window. Video retains only the latest pending
