@@ -109,6 +109,10 @@ The core safety and privacy invariants are:
 : Uses linked FFmpeg libraries for thumbnails and playback, applies sample
   aspect ratio and display-matrix rotation, resamples audio for Rodio, and
   exposes bounded playback events to the GUI.
+  The first frame of an H.264 or VP9 video is decoded without FFmpeg's analysis
+  of the file, which decodes that frame too. That takes a header that lists its
+  streams, with one video among them, and a first packet that holds the first
+  frame on display. Every other file is analysed, as playback always does.
 
 `src/rotate.rs`
 : Turns decoded pictures upright, a square of pixels at a time.
