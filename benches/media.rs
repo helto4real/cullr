@@ -34,8 +34,13 @@
 //! Results go to stdout and everything else to stderr, where the audio library
 //! writes a line per played clip; `2>/dev/null` hides it.
 //!
+//! The cases named `@pane` decode as for a preview in a window 1900 pixels wide.
+//! Revisions without `decode_size` decode those at 3840 instead, so compare them
+//! with `@3840`.
+//!
 //! Only cullr's public API is used, so this file also compiles against older
-//! revisions: copy it there along with the `[[bench]]` entry in `Cargo.toml`.
+//! revisions: copy it there along with the `[[bench]]` entry in `Cargo.toml`, and
+//! leave out what uses `DecodeSize::Shown` where that does not exist.
 
 use std::{
     collections::BTreeMap,
@@ -50,9 +55,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use cullr::{
-    decode::decode_rgba_capped,
+    decode::{decode_rgba, decode_rgba_capped},
+    decode_size::DecodeSize,
     scanner::{ScanOptions, scan_directory},
-    video::{PlaybackEvents, decode_first_frame_rgba, spawn_playback},
+    video::{PlaybackEvents, decode_first_frame, decode_first_frame_rgba, spawn_playback},
 };
 use eframe::egui::ColorImage;
 use image::RgbaImage;
@@ -71,6 +77,11 @@ const MEDIA_VERSION: &str = "media-v1";
 /// size in between.
 const PREVIEW_CAP: u32 = 3840;
 const THUMB_CAP: u32 = 320;
+/// A preview in a window that covers half of a 4K screen, status bar excluded.
+const PANE: DecodeSize = DecodeSize::Shown {
+    pane: (1900, 1037),
+    cap: PREVIEW_CAP,
+};
 const IMAGE_CAPS: [u32; 3] = [PREVIEW_CAP, 1920, THUMB_CAP];
 const FRAME_CAPS: [u32; 2] = [PREVIEW_CAP, THUMB_CAP];
 
@@ -344,6 +355,13 @@ impl Bench {
                 Ok(())
             });
         }
+        let name = format!("image/{name}@pane");
+        self.case(&name, |bench| {
+            let path = file(bench)?;
+            let samples = time_ms(|| Ok(color_image(decode_rgba(&path, PANE)?)))?;
+            bench.record(&name, Unit::Milliseconds, samples);
+            Ok(())
+        });
     }
 
     fn thumbnails(&mut self) {
@@ -395,6 +413,13 @@ impl Bench {
                     Ok(())
                 });
             }
+            let name = format!("frame/{}@pane", recipe.name);
+            self.case(&name, |bench| {
+                let path = bench.file(recipe)?;
+                let samples = time_ms(|| Ok(color_image(decode_first_frame(&path, PANE)?)))?;
+                bench.record(&name, Unit::Milliseconds, samples);
+                Ok(())
+            });
         }
     }
 
