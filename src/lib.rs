@@ -2,6 +2,7 @@ pub mod browser;
 pub mod cli;
 pub mod clipboard;
 pub mod decode;
+mod decode_budget;
 mod decode_queue;
 pub mod decode_size;
 pub mod delete;

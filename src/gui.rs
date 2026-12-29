@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -41,6 +41,7 @@ use crate::{
         DecodedImage, decode_memory_limit, decode_rgba_cancellable,
         estimated_color_image_decode_bytes,
     },
+    decode_budget::{DecodeMemoryBudget, DecodeMemoryPermit},
     decode_queue::{DecodeQueue, Work},
     decode_size::{DecodeSize, Pane, capped_dimensions},
     delete,
@@ -271,93 +272,6 @@ struct DecodedPicture {
     source_size: (u32, u32),
 }
 
-struct DecodeMemoryBudget {
-    capacity: usize,
-    available: Mutex<usize>,
-    ready: Condvar,
-}
-
-impl DecodeMemoryBudget {
-    fn new(capacity: usize) -> Arc<Self> {
-        Arc::new(Self {
-            capacity,
-            available: Mutex::new(capacity),
-            ready: Condvar::new(),
-        })
-    }
-
-    #[cfg(test)]
-    fn acquire(
-        self: &Arc<Self>,
-        requested: usize,
-    ) -> std::result::Result<DecodeMemoryPermit, DecodeMemoryBudgetExceeded> {
-        self.acquire_cancellable(requested, &|| false)
-            .map(|permit| permit.expect("cancellation is disabled"))
-    }
-
-    fn acquire_cancellable(
-        self: &Arc<Self>,
-        requested: usize,
-        cancelled: &impl Fn() -> bool,
-    ) -> std::result::Result<Option<DecodeMemoryPermit>, DecodeMemoryBudgetExceeded> {
-        if requested == 0 || requested > self.capacity {
-            return Err(DecodeMemoryBudgetExceeded {
-                requested,
-                capacity: self.capacity,
-            });
-        }
-        let bytes = requested;
-        let mut available = self
-            .available
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *available < bytes {
-            if cancelled() {
-                return Ok(None);
-            }
-            let (next, _) = self
-                .ready
-                .wait_timeout(available, Duration::from_millis(20))
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            available = next;
-        }
-        if cancelled() {
-            return Ok(None);
-        }
-        *available -= bytes;
-        Ok(Some(DecodeMemoryPermit {
-            budget: Arc::clone(self),
-            bytes,
-        }))
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("decode needs {requested} bytes but the shared budget is {capacity} bytes")]
-struct DecodeMemoryBudgetExceeded {
-    requested: usize,
-    capacity: usize,
-}
-
-struct DecodeMemoryPermit {
-    budget: Arc<DecodeMemoryBudget>,
-    bytes: usize,
-}
-
-impl Drop for DecodeMemoryPermit {
-    fn drop(&mut self) {
-        let mut available = self
-            .budget
-            .available
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *available = (*available)
-            .saturating_add(self.bytes)
-            .min(self.budget.capacity);
-        self.budget.ready.notify_all();
-    }
-}
-
 /// A small worker pool that turns paths into oriented RGBA buffers.
 struct DecodeService {
     queue: Arc<DecodeQueue<TexKey, DecodeJob, DecodeResult>>,
@@ -439,14 +353,14 @@ impl DecodeService {
     fn cancel_pending(&mut self) {
         self.queue.cancel();
         self.submitted = None;
-        self.memory_budget.ready.notify_all();
+        self.memory_budget.wake_waiting();
     }
 }
 
 impl Drop for DecodeService {
     fn drop(&mut self) {
         self.queue.close();
-        self.memory_budget.ready.notify_all();
+        self.memory_budget.wake_waiting();
     }
 }
 
@@ -536,7 +450,7 @@ fn run_decode(
         // the whole budget decodes alone rather than failing.
         MediaKind::Video(_) => {
             video::decode_first_frame_rgba_reserving(&key.path, job.size, cancelled, |bytes| {
-                Ok(budget.acquire_cancellable(bytes.clamp(1, budget.capacity), cancelled)?)
+                Ok(budget.acquire_cancellable(bytes.clamp(1, budget.capacity()), cancelled)?)
             })
             .map(|decoded| {
                 decoded.map(
@@ -7172,25 +7086,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_memory_permits_restore_the_reserved_capacity() {
-        let budget = DecodeMemoryBudget::new(100);
-        let permit = budget.acquire(60).unwrap();
-        assert_eq!(*budget.available.lock().unwrap(), 40);
-
-        drop(permit);
-
-        assert_eq!(*budget.available.lock().unwrap(), 100);
-    }
-
-    #[test]
-    fn decode_memory_budget_rejects_oversized_reservations() {
-        let budget = DecodeMemoryBudget::new(100);
-
-        assert!(budget.acquire(101).is_err());
-        assert_eq!(*budget.available.lock().unwrap(), 100);
-    }
-
-    #[test]
     fn actual_size_decode_fits_the_largest_gpu_texture() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wide.png");
@@ -7271,16 +7166,6 @@ mod tests {
         assert_eq!(bytes, native * 8 + 320 * 180 * 4 * 4);
         assert!(bytes < 32 * 1024 * 1024);
         assert!(bytes < crate::decode::decode_memory_limit() / 8);
-    }
-
-    #[test]
-    fn decode_memory_wait_stops_when_work_is_cancelled() {
-        let budget = DecodeMemoryBudget::new(100);
-        let _all_memory = budget.acquire(100).unwrap();
-
-        let permit = budget.acquire_cancellable(1, &|| true).unwrap();
-
-        assert!(permit.is_none());
     }
 
     #[test]
@@ -8442,7 +8327,7 @@ mod tests {
             let permit = valid.then(|| {
                 app.decoder
                     .memory_budget
-                    .acquire(app.decoder.memory_budget.capacity)
+                    .acquire(app.decoder.memory_budget.capacity())
                     .unwrap()
             });
             for time in 0..4 {
