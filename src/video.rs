@@ -1358,7 +1358,23 @@ mod tests {
     }
 
     /// B-frames, so decode order differs from display order.
-    const H264_B_FRAMES: [&str; 6] = ["-c:v", "libx264", "-bf", "3", "-pix_fmt", "yuv420p"];
+    const MPEG4_B_FRAMES: &[&str] = &["-c:v", "mpeg4", "-bf", "2"];
+    const H264_B_FRAMES: &[&str] = &["-c:v", "libx264", "-bf", "3", "-pix_fmt", "yuv420p"];
+
+    /// The encodings with B-frames that the installed FFmpeg can make. Fedora's
+    /// comes without x264.
+    fn b_frame_encodings() -> Vec<(&'static str, &'static [&'static str])> {
+        let encoders = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .expect("FFmpeg is required for the video tests");
+        let has_x264 = String::from_utf8_lossy(&encoders.stdout).contains(" libx264 ");
+        let mut encodings = vec![("mpeg4.mp4", MPEG4_B_FRAMES)];
+        if has_x264 {
+            encodings.push(("h264.mp4", H264_B_FRAMES));
+        }
+        encodings
+    }
 
     #[test]
     fn playback_threads_follow_the_machine_up_to_a_bound() {
@@ -1399,14 +1415,6 @@ mod tests {
     #[test]
     fn only_playback_decodes_with_threads_and_its_frames_are_unchanged() {
         let temp = tempfile::tempdir().unwrap();
-        let path = test_clip(
-            temp.path(),
-            "threads.mp4",
-            "testsrc2=s=64x48:r=25:d=1",
-            &H264_B_FRAMES,
-        );
-        let mut single = setup_for(&path, DecodePurpose::FirstFrame);
-        let mut threaded = setup_for(&path, DecodePurpose::Playback);
         let threading = |context: &codec::context::Context| {
             // SAFETY: the context is valid for the duration of the read.
             unsafe {
@@ -1417,38 +1425,48 @@ mod tests {
         let (_, default_type) = threading(&codec::context::Context::new());
         let available = thread::available_parallelism().map_or(1, NonZero::get);
 
-        assert_eq!(threading(&single.decoder), (1, default_type));
-        assert_eq!(
-            threading(&threaded.decoder),
-            (playback_decode_threads(available), default_type)
-        );
-        let frames = decode_all(&mut single, &path);
-        assert_eq!(frames.len(), 25);
-        assert!(frames == decode_all(&mut threaded, &path));
+        for (name, encoding) in b_frame_encodings() {
+            let path = test_clip(temp.path(), name, "testsrc2=s=64x48:r=25:d=1", encoding);
+            let mut single = setup_for(&path, DecodePurpose::FirstFrame);
+            let mut threaded = setup_for(&path, DecodePurpose::Playback);
+
+            assert_eq!(threading(&single.decoder), (1, default_type), "{name}");
+            assert_eq!(
+                threading(&threaded.decoder),
+                (playback_decode_threads(available), default_type),
+                "{name}"
+            );
+            let frames = decode_all(&mut single, &path);
+            assert_eq!(frames.len(), 25, "{name}");
+            assert!(frames == decode_all(&mut threaded, &path), "{name}");
+        }
     }
 
     #[test]
     fn a_lighter_decode_load_leaves_the_remaining_frames_intact() {
         let temp = tempfile::tempdir().unwrap();
-        let path = test_clip(
-            temp.path(),
-            "skip.mp4",
-            "testsrc2=s=64x48:r=25:d=1",
-            &H264_B_FRAMES,
-        );
-        let all = decode_all(&mut setup_for(&path, DecodePurpose::Playback), &path);
-        let mut setup = setup_for(&path, DecodePurpose::Playback);
-        let load = DecodeLoad {
-            skips_frames: true,
-            ..Default::default()
-        };
-        setup.decoder.skip_frame(load.discard());
+        for (name, encoding) in b_frame_encodings() {
+            let path = test_clip(temp.path(), name, "testsrc2=s=64x48:r=25:d=1", encoding);
+            let all = decode_all(&mut setup_for(&path, DecodePurpose::Playback), &path);
+            let mut setup = setup_for(&path, DecodePurpose::Playback);
+            let load = DecodeLoad {
+                skips_frames: true,
+                ..Default::default()
+            };
+            setup.decoder.skip_frame(load.discard());
 
-        let references = decode_all(&mut setup, &path);
+            let references = decode_all(&mut setup, &path);
 
-        assert!(!references.is_empty() && references.len() < all.len());
-        assert!(references.iter().all(|frame| all.contains(frame)));
-        assert!(references.is_sorted_by_key(|(timestamp, _)| *timestamp));
+            assert!(
+                !references.is_empty() && references.len() < all.len(),
+                "{name}"
+            );
+            assert!(references.iter().all(|frame| all.contains(frame)), "{name}");
+            assert!(
+                references.is_sorted_by_key(|(timestamp, _)| *timestamp),
+                "{name}"
+            );
+        }
     }
 
     /// The picture the first-frame decode returns, and whether it came from
@@ -1469,15 +1487,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let clip = |name, encoding: &[&str]| test_clip(temp.path(), name, SOURCE, encoding);
         let mpeg2 = ["-c:v", "mpeg2video", "-bf", "2", "-g", "10"];
-        let mpeg4 = ["-c:v", "mpeg4", "-bf", "2"];
         // Splitting a stream leaves later parts that start in the middle of it.
         let part = |pattern, encoding: &[&str], split: &[&str]| {
             clip(pattern, &[encoding, &["-f", "segment"], split].concat());
             temp.path().join(pattern.replace("%d", "1"))
         };
-        let cases = [
-            (clip("h264.mp4", &H264_B_FRAMES), true),
-            (clip("mpeg4.mp4", &mpeg4), true),
+        let mut cases = vec![
             (clip("mpeg2.ts", &mpeg2), true),
             (
                 clip("single.mp4", &["-c:v", "mpeg4", "-frames:v", "1"]),
@@ -1496,12 +1511,15 @@ mod tests {
             (
                 part(
                     "cut%d.mkv",
-                    &mpeg4,
+                    MPEG4_B_FRAMES,
                     &["-segment_time", "0.2", "-break_non_keyframes", "1"],
                 ),
                 false,
             ),
         ];
+        for (name, encoding) in b_frame_encodings() {
+            cases.push((clip(name, encoding), true));
+        }
 
         for (path, expect_drained) in cases {
             let (image, drained) = first_frame(&path);
