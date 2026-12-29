@@ -394,7 +394,7 @@ fn decode_source(
 }
 
 /// EXIF orientations 5..=8 rotate the image by 90°, swapping its display axes.
-fn oriented_size((width, height): (u32, u32), orientation: Option<u16>) -> (u32, u32) {
+pub(crate) fn oriented_size((width, height): (u32, u32), orientation: Option<u16>) -> (u32, u32) {
     if matches!(orientation, Some(5..=8)) {
         (height, width)
     } else {

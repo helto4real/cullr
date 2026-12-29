@@ -79,6 +79,11 @@ The core safety and privacy invariants are:
   alpha, and EXIF orientation is applied last. Also estimates the peak memory of
   all this, which the workers reserve before they start.
 
+`src/embedded_thumb.rs`
+: Reads the small picture that cameras store in the EXIF data of a JPEG, from the
+  header alone. Turns it upright and cuts away the black bars it may have, and
+  gives nothing when its shape says that it does not show the photo as it is now.
+
 `src/decode_queue.rs`
 : Holds the prioritised decode jobs and their finished results between the UI
   and the decode workers. Free of egui types.

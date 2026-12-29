@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use exif::{In, Reader, Tag, Value};
+use exif::{Exif, In, Reader, Tag, Value};
 use image::ImageReader;
 use time::{PrimitiveDateTime, macros::format_description};
 
@@ -97,11 +97,7 @@ pub fn read_exif_metadata(path: &Path) -> Result<ExifMetadata> {
     let mut reader = BufReader::new(file);
     let exif = Reader::new().read_from_container(&mut reader)?;
 
-    let orientation = exif
-        .get_field(Tag::Orientation, In::PRIMARY)
-        .and_then(|field| field.value.get_uint(0))
-        .and_then(|value| u16::try_from(value).ok())
-        .filter(|value| (1..=8).contains(value));
+    let orientation = exif_orientation(&exif, In::PRIMARY);
 
     let date = exif
         .get_field(Tag::DateTimeOriginal, In::PRIMARY)
@@ -109,6 +105,14 @@ pub fn read_exif_metadata(path: &Path) -> Result<ExifMetadata> {
         .and_then(parse_exif_datetime);
 
     Ok(ExifMetadata { date, orientation })
+}
+
+/// The orientation of the photo or of its embedded thumbnail, if it is valid.
+pub(crate) fn exif_orientation(exif: &Exif, picture: In) -> Option<u16> {
+    exif.get_field(Tag::Orientation, picture)
+        .and_then(|field| field.value.get_uint(0))
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|value| (1..=8).contains(value))
 }
 
 fn read_exif_metadata_for_sort(path: &Path) -> Result<ExifMetadata> {

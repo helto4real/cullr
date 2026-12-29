@@ -7,6 +7,7 @@ pub mod decode_size;
 pub mod delete;
 mod draw_controller;
 mod draw_policy;
+pub mod embedded_thumb;
 mod gpu_monitor;
 pub mod gui;
 pub mod metadata;
