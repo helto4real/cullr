@@ -15,9 +15,10 @@ pub(crate) const PRESSURE_ENTER_FREE_BYTES: u64 = 384 * MIB;
 /// Above this much free VRAM, cullr resumes normal caching. The gap to
 /// [`PRESSURE_ENTER_FREE_BYTES`] keeps cache refills from flipping the state.
 pub(crate) const PRESSURE_LEAVE_FREE_BYTES: u64 = 1024 * MIB;
-/// Least total VRAM for free VRAM to decide how cullr starts. Integrated GPUs
-/// often have less, all but a little of it in use, and borrow system memory.
-const LAUNCH_MIN_TOTAL_BYTES: u64 = 2048 * MIB;
+/// Least total VRAM for free VRAM to decide what draws the window. Integrated
+/// GPUs often have less, all but a little of it in use, and borrow system
+/// memory.
+pub(crate) const LAUNCH_MIN_TOTAL_BYTES: u64 = 2048 * MIB;
 /// How often free VRAM is read while frames are painted.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 /// Free VRAM a texture upload must leave for the window's own buffers, which

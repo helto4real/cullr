@@ -4,6 +4,8 @@ pub mod clipboard;
 pub mod decode;
 mod decode_queue;
 pub mod delete;
+#[expect(dead_code, reason = "nothing feeds the policy yet")]
+mod draw_policy;
 pub mod gui;
 pub mod metadata;
 pub mod refresh;
