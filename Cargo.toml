@@ -41,7 +41,8 @@ icu = { version = "2", features = ["compiled_data"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Physical memory size sets the image decode memory limit.
+# Physical memory size sets the image decode memory limit, and thumbnails are
+# decoded ahead by threads that yield to all others.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -52,7 +53,10 @@ libloading = "0.8"
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile = "3"

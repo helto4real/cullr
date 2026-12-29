@@ -19,6 +19,8 @@ pub mod scanner;
 pub mod software_gl;
 pub mod sorter;
 pub mod state;
+mod thread_priority;
+mod thumb_fill;
 pub mod thumb_store;
 pub mod video;
 mod vram;

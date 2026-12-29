@@ -57,7 +57,8 @@ use crate::{
         AppState, BrowserEntry, BrowserEntryKind, BrowserPaneFocus, BrowserState, MediaEntry,
         MediaKind, MediaMode, SortMode, ViewMode, ZoomMode,
     },
-    thumb_store::{self, Thumb, ThumbStore},
+    thumb_fill,
+    thumb_store::{self, Filled, Thumb, ThumbStore},
     video,
     vram::{self, PressureChange, VramMonitor, VramReading, VramShortfall},
     watcher::{ChangedPath, MediaWatcher, WatchMessage, WatchPath, WatchStatus, path_is_within},
@@ -308,6 +309,12 @@ impl DecodeService {
                 }
             });
         }
+        thumb_fill::start(
+            thumb_fill::thread_count(threads),
+            &service.thumbs,
+            &service.memory_budget,
+            fill_thumbnail,
+        );
         service
     }
 
@@ -340,6 +347,7 @@ impl DecodeService {
 
     fn cancel_pending(&mut self) {
         self.queue.cancel();
+        self.thumbs.interrupt_fill();
         self.submitted = None;
         self.memory_budget.wake_waiting();
     }
@@ -348,6 +356,7 @@ impl DecodeService {
 impl Drop for DecodeService {
     fn drop(&mut self) {
         self.queue.close();
+        self.thumbs.close();
         self.memory_budget.wake_waiting();
     }
 }
@@ -441,6 +450,24 @@ fn work_on(
             Ok(thumb) => thumbs.insert(&key, thumb),
             Err(error) => tracing::warn!(%error, "cannot keep a thumbnail"),
         }
+    }
+}
+
+/// Decode a thumbnail that nobody asked for yet, unless that takes more memory
+/// than `limit`.
+fn fill_thumbnail(key: &TexKey, limit: usize, cancelled: &dyn Fn() -> bool) -> Filled {
+    let size = DecodeSize::Capped(THUMB_CAP);
+    let reserve = |bytes| Ok((bytes <= limit).then_some(()));
+    let packed =
+        decode_media(&key.path, &key.media_kind, size, &cancelled, reserve).and_then(|decoded| {
+            decoded
+                .map(|(DecodedImage { image, source_size }, ())| Thumb::pack(&image, source_size))
+                .transpose()
+        });
+    match packed {
+        Ok(Some(thumb)) => Filled::Thumb(thumb),
+        _ if cancelled() => Filled::Cancelled,
+        _ => Filled::GaveUp,
     }
 }
 
@@ -6050,7 +6077,7 @@ mod tests {
     use crate::state::{ImageKind, MediaEntry, SortMode, VideoKind};
     use clap::Parser;
     use flume::{Receiver, Sender};
-    use std::{ffi::OsString, fs};
+    use std::{ffi::OsString, fs, sync::atomic::AtomicUsize};
     use tempfile::tempdir;
 
     #[test]
@@ -7881,6 +7908,113 @@ mod tests {
         fs::remove_file(logo).unwrap();
         assert!(show_all(&mut app) == decoded);
         assert!(app.failed.is_empty());
+    }
+
+    #[test]
+    fn thumbnails_are_filled_in_only_while_the_user_waits_for_nothing() {
+        let (mut app, queue, ctx) = many_images_app(400, 0, ViewMode::Grid);
+        let may_fill = |app: &mut GuiApp, focused| {
+            frame_output(app, &ctx, focused, 0.0);
+            app.decoder.thumbs.may_fill()
+        };
+        let finish_all = |app: &mut GuiApp| {
+            // The first frame finds out which cells there are.
+            for _ in 0..2 {
+                frame_output(app, &ctx, true, 0.0);
+            }
+            while !decode_pending(&queue, PHOTO).is_empty() || queue.result_count() > 0 {
+                frame_output(app, &ctx, true, 0.0);
+            }
+        };
+
+        assert!(!may_fill(&mut app, true), "cells are still empty");
+        finish_all(&mut app);
+        assert!(may_fill(&mut app, true));
+        let nearest = app.decoder.thumbs.try_next_missing().unwrap();
+        assert!(nearest.key == TexKey::for_entry(&app.state.entries[0], Variant::Thumb, 0));
+
+        assert!(!may_fill(&mut app, false), "another window is in use");
+        assert!(app.decoder.thumbs.is_cancelled(&nearest));
+        assert!(may_fill(&mut app, true));
+
+        // Neither a preview nor a jump in the grid has to wait.
+        app.state.mode = ViewMode::Preview;
+        app.set_current_index(200);
+        assert!(!may_fill(&mut app, true));
+        finish_all(&mut app);
+        assert!(may_fill(&mut app, true));
+        let nearest = app.decoder.thumbs.try_next_missing().unwrap();
+        assert!(nearest.key == TexKey::for_entry(&app.state.entries[200], Variant::Thumb, 0));
+
+        let path = app.state.entries[200].path.clone();
+        app.active_video = Some(ActiveVideo {
+            handle: video::PlaybackHandle::test_handle(path, false),
+            texture: None,
+            position: Duration::ZERO,
+            duration: None,
+            ended: false,
+        });
+        assert!(!may_fill(&mut app, true), "a video plays");
+        app.active_video = None;
+        assert!(may_fill(&mut app, true));
+
+        app.view_complete = false;
+        assert!(!may_fill(&mut app, true), "a scan runs");
+    }
+
+    #[test]
+    fn the_background_fills_in_what_it_can_and_wakes_nobody() {
+        let temp = tempdir().unwrap();
+        let kind = MediaKind::Image(ImageKind::Jpeg);
+        let entries: Vec<_> = ["a.jpg", "b.png", "broken.jpg", "c.jpg"]
+            .map(|name| {
+                let path = temp.path().join(name);
+                if name == "broken.jpg" {
+                    touch(&path);
+                } else {
+                    image::RgbImage::new(400, 200).save(&path).unwrap();
+                }
+                media_entry(path, kind.clone(), 0)
+            })
+            .into();
+        let mut app = GuiApp::new(app_state(entries, 0), None, true, false, PathBuf::new());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        *app.decoder.repaint.lock().unwrap() = Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        // As if the previews were there already, so that nobody waits.
+        app.guide_thumb_store(false);
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while app.decoder.thumbs.progress() != (4, 3) {
+            assert!(Instant::now() < deadline, "not everything was filled in");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        for index in [0, 1, 3] {
+            let key = TexKey::for_entry(&app.state.entries[index], Variant::Thumb, 0);
+            let thumb = app.decoder.thumbs.get(&key).unwrap();
+            assert_eq!(thumb.source_size(), (400, 200));
+            assert_eq!(thumb.unpack().unwrap().dimensions(), (320, 160));
+        }
+    }
+
+    #[test]
+    fn a_file_too_large_for_the_background_is_left_to_the_user() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("large.png");
+        image::RgbImage::new(400, 200).save(&path).unwrap();
+        let entry = media_entry(path, MediaKind::Image(ImageKind::Png), 0);
+        let key = TexKey::for_entry(&entry, Variant::Thumb, 0);
+        let bytes = 400 * 200 * 7;
+
+        let fill = |limit, cancelled| fill_thumbnail(&key, limit, &|| cancelled);
+
+        assert!(matches!(fill(bytes / 2, false), Filled::GaveUp));
+        assert!(matches!(fill(bytes * 2, false), Filled::Thumb(_)));
+        assert!(matches!(fill(bytes * 2, true), Filled::Cancelled));
     }
 
     #[test]

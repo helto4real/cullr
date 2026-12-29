@@ -14,9 +14,6 @@
 //! Every lock here is held only to look something up or move it. Even so, threads
 //! that may stand still for long must not take it; see `thumb_fill`.
 
-// The background that fills the store comes with the next commit.
-#![allow(dead_code)]
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     hash::Hash,
