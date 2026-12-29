@@ -74,6 +74,10 @@ pub struct CreationContext<'s> {
     #[cfg(feature = "glow")]
     pub get_proc_address: Option<&'s dyn Fn(&std::ffi::CStr) -> *const std::ffi::c_void>,
 
+    /// cullr patch: what draws the window, see [`NativeOptions::cpu_fallback`].
+    #[cfg(all(feature = "glow", not(target_arch = "wasm32")))]
+    pub draw_device: crate::DrawDevice,
+
     /// The underlying WGPU render state.
     ///
     /// Only available when compiling with the `wgpu` feature and using [`Renderer::Wgpu`].
@@ -121,6 +125,8 @@ impl CreationContext<'_> {
             gl: None,
             #[cfg(feature = "glow")]
             get_proc_address: None,
+            #[cfg(all(feature = "glow", not(target_arch = "wasm32")))]
+            draw_device: crate::DrawDevice::Gpu,
             #[cfg(feature = "wgpu")]
             wgpu_render_state: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -193,6 +199,14 @@ pub trait App {
     /// If you need to abort an exit use [`Self::on_close_event`].
     #[cfg(not(feature = "glow"))]
     fn on_exit(&mut self) {}
+
+    /// cullr patch: called after every [`Frame::request_draw_device`], also a failed one, before
+    /// the next [`Self::update`].
+    ///
+    /// Unless `change.error` is set, the [`glow`] context is a new one. It is current, so
+    /// you can recreate your own OpenGL objects here. The old ones are already gone.
+    #[cfg(all(feature = "glow", not(target_arch = "wasm32")))]
+    fn draw_device_changed(&mut self, _change: &crate::DrawDeviceChange, _frame: &mut Frame) {}
 
     // ---------
     // Settings:
@@ -316,6 +330,13 @@ pub struct NativeOptions {
     /// Default: [`HardwareAcceleration::Preferred`].
     pub hardware_acceleration: HardwareAcceleration,
 
+    /// cullr patch: if the GPU cannot be used at launch, draw the window on the CPU
+    /// ([`crate::DrawDevice::Cpu`]) instead of failing.
+    ///
+    /// Only for the `glow` renderer, on Linux with Wayland and Mesa. If the CPU cannot be used
+    /// either, you get the error from the GPU. The default is `false`.
+    pub cpu_fallback: bool,
+
     /// What rendering backend to use.
     #[cfg(any(feature = "glow", feature = "wgpu"))]
     pub renderer: Renderer,
@@ -434,6 +455,7 @@ impl Default for NativeOptions {
             depth_buffer: 0,
             stencil_buffer: 0,
             hardware_acceleration: HardwareAcceleration::Preferred,
+            cpu_fallback: false,
 
             #[cfg(any(feature = "glow", feature = "wgpu"))]
             renderer: Renderer::default(),
@@ -637,6 +659,10 @@ pub struct Frame {
     pub(crate) glow_register_native_texture:
         Option<Box<dyn FnMut(glow::Texture) -> egui::TextureId>>,
 
+    /// cullr patch: what draws the window.
+    #[cfg(all(feature = "glow", not(target_arch = "wasm32")))]
+    pub(crate) draw_device: crate::draw_device::DrawDeviceState,
+
     /// Can be used to manage GPU resources for custom rendering with WGPU using [`egui::PaintCallback`]s.
     #[cfg(feature = "wgpu")]
     #[doc(hidden)]
@@ -682,6 +708,8 @@ impl Frame {
             gl: None,
             #[cfg(all(feature = "glow", not(target_arch = "wasm32")))]
             glow_register_native_texture: None,
+            #[cfg(all(feature = "glow", not(target_arch = "wasm32")))]
+            draw_device: Default::default(),
             info: IntegrationInfo::mock(),
             #[cfg(not(target_arch = "wasm32"))]
             raw_display_handle: Err(HandleError::NotSupported),

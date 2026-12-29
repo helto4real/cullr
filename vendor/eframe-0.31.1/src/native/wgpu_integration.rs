@@ -262,6 +262,8 @@ impl<'app> WgpuWinitApp<'app> {
             gl: None,
             #[cfg(feature = "glow")]
             get_proc_address: None,
+            #[cfg(feature = "glow")]
+            draw_device: crate::DrawDevice::Gpu, // cullr patch
             wgpu_render_state,
             raw_display_handle: window.display_handle().map(|h| h.as_raw()),
             raw_window_handle: window.window_handle().map(|h| h.as_raw()),

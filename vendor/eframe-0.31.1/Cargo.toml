@@ -150,6 +150,12 @@ wayland = [
     "egui_glow?/wayland",
     "glutin?/wayland",
     "glutin-winit?/wayland",
+    # cullr patch: drawing the window on the CPU
+    "dep:bytemuck",
+    "dep:memmap2",
+    "dep:rustix",
+    "dep:wayland-backend",
+    "dep:wayland-client",
 ]
 web_screen_reader = [
     "web-sys/SpeechSynthesis",
@@ -266,8 +272,32 @@ version = "0.30.7"
 features = ["rwh_06"]
 default-features = false
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.directories]
-version = "5"
+# cullr patch: the dev-dependency on `directories` is removed, since cargo can
+# only run the tests of a crate outside the workspace if it has none:
+# `cargo test --locked -p eframe`.
+
+# cullr patch: the next five draw the window on the CPU.
+[target.'cfg(target_os = "linux")'.dependencies.bytemuck]
+version = "1.7.2"
+optional = true
+
+[target.'cfg(target_os = "linux")'.dependencies.memmap2]
+version = "0.9"
+optional = true
+
+[target.'cfg(target_os = "linux")'.dependencies.rustix]
+version = "1.0"
+features = ["fs"]
+optional = true
+
+[target.'cfg(target_os = "linux")'.dependencies.wayland-backend]
+version = "0.3"
+features = ["client_system"]
+optional = true
+
+[target.'cfg(target_os = "linux")'.dependencies.wayland-client]
+version = "0.31"
+optional = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.bytemuck]
 version = "1.7.2"

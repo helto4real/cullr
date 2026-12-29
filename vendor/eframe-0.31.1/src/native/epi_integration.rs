@@ -189,6 +189,8 @@ impl EpiIntegration {
             gl,
             #[cfg(feature = "glow")]
             glow_register_native_texture,
+            #[cfg(feature = "glow")]
+            draw_device: Default::default(), // cullr patch
             #[cfg(feature = "wgpu")]
             wgpu_render_state,
             raw_display_handle: window.display_handle().map(|h| h.as_raw()),

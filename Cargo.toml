@@ -66,7 +66,8 @@ harness = false
 [patch.crates-io]
 # eframe 0.31.1 quits when a buffer swap fails, which EGL reports as
 # EGL_BAD_ALLOC whenever another process (e.g. image generation) fills VRAM.
-# The local patch drops that frame and retries; see vendor/README.md.
+# The local patch drops that frame and retries. It can also move the window
+# between the GPU and the CPU; see vendor/README.md.
 eframe = { path = "vendor/eframe-0.31.1" }
 ffmpeg-next = { path = "vendor/ffmpeg-next-8.1.0" }
 ffmpeg-sys-next = { path = "vendor/ffmpeg-sys-next-8.1.0" }

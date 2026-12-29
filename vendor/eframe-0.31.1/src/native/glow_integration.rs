@@ -8,7 +8,7 @@
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     num::NonZeroU32,
     rc::Rc,
     sync::Arc,
@@ -38,14 +38,28 @@ use egui::{
 use egui_winit::accesskit_winit;
 
 use crate::{
-    native::epi_integration::EpiIntegration, App, AppCreator, CreationContext, NativeOptions,
-    Result, Storage,
+    draw_device::{PresentError, Presented}, // cullr patch
+    native::epi_integration::EpiIntegration,
+    App,
+    AppCreator,
+    CreationContext,
+    DrawDevice,
+    NativeOptions,
+    Result,
+    Storage,
 };
 
 use super::{
     epi_integration, event_loop_context,
     winit_integration::{create_egui_context, EventResult, UserEvent, WinitApp},
 };
+
+// cullr patch: move the window between the GPU and the CPU.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+mod draw_device;
+#[cfg(not(all(target_os = "linux", feature = "wayland")))]
+#[path = "glow_integration/draw_device_unsupported.rs"]
+mod draw_device;
 
 // ----------------------------------------------------------------------------
 // Types:
@@ -94,6 +108,18 @@ struct GlowWinitRunning<'app> {
 /// The setup is divided between the `new` fn and `on_resume` fn. we can just assume that `on_resume` is a continuation of
 /// `new` fn on all platforms. only on android, do we get multiple resumed events because app can be suspended.
 struct GlutinWindowContext {
+    /// cullr patch: set while the CPU draws the root window. The fields below then hold the
+    /// software renderer's config and context, and no viewport has a `gl_surface`.
+    ///
+    /// First, since it must go before the window that it draws.
+    cpu: Option<draw_device::CpuWindow>,
+    #[cfg_attr(not(all(target_os = "linux", feature = "wayland")), allow(dead_code))]
+    draw_options: draw_device::DrawOptions,
+
+    /// cullr patch: how many textures the app has registered. Counted here and not by the
+    /// painter, so that an id is not used again after a change of painter.
+    native_textures: Rc<Cell<u64>>,
+
     egui_ctx: egui::Context,
 
     swap_interval: glutin::surface::SwapInterval,
@@ -167,6 +193,40 @@ impl<'app> GlowWinitApp<'app> {
         )
         .with_visible(false); // Start hidden until we render the first frame to fix white flash on startup (https://github.com/emilk/egui/pull/3631)
 
+        // cullr patch: draw on the CPU if the GPU cannot be used.
+        let result = Self::create_gpu_window(
+            egui_ctx,
+            event_loop,
+            native_options,
+            winit_window_builder.clone(),
+            window_settings,
+        );
+        match result {
+            Err(gpu_error) if native_options.cpu_fallback => draw_device::create_cpu_window(
+                egui_ctx,
+                event_loop,
+                native_options,
+                winit_window_builder,
+                window_settings,
+            )
+            .inspect(|_| log::warn!("Drawing on the CPU, since the GPU failed: {gpu_error}"))
+            .map_err(|cpu_error| {
+                log::warn!("The CPU cannot draw the window either: {cpu_error}");
+                gpu_error
+            }),
+            result => result,
+        }
+    }
+
+    /// cullr patch: the rest of [`Self::create_glutin_windowed_context`].
+    #[allow(unsafe_code)]
+    fn create_gpu_window(
+        egui_ctx: &egui::Context,
+        event_loop: &ActiveEventLoop,
+        native_options: &NativeOptions,
+        winit_window_builder: ViewportBuilder,
+        window_settings: Option<egui_winit::WindowSettings>,
+    ) -> Result<(GlutinWindowContext, egui_glow::Painter)> {
         let mut glutin_window_context = unsafe {
             GlutinWindowContext::new(egui_ctx, winit_window_builder, native_options, event_loop)?
         };
@@ -195,7 +255,8 @@ impl<'app> GlowWinitApp<'app> {
             "",
             native_options.shader_version,
             native_options.dithering,
-        )?;
+        )
+        .inspect_err(|_| glutin_window_context.release_context())?; // cullr patch
 
         Ok((glutin_window_context, painter))
     }
@@ -238,7 +299,7 @@ impl<'app> GlowWinitApp<'app> {
 
         let painter = Rc::new(RefCell::new(painter));
 
-        let integration = EpiIntegration::new(
+        let mut integration = EpiIntegration::new(
             egui_ctx,
             &glutin.window(ViewportId::ROOT),
             &self.app_name,
@@ -247,11 +308,13 @@ impl<'app> GlowWinitApp<'app> {
             Some(gl.clone()),
             Some(Box::new({
                 let painter = painter.clone();
-                move |native| painter.borrow_mut().register_native_texture(native)
+                let count = glutin.native_textures.clone();
+                move |native| register_native_texture(&mut painter.borrow_mut(), &count, native)
             })),
             #[cfg(feature = "wgpu")]
             None,
         );
+        integration.frame.draw_device.device = glutin.draw_device(); // cullr patch
 
         {
             let event_loop_proxy = self.repaint_proxy.clone();
@@ -312,6 +375,7 @@ impl<'app> GlowWinitApp<'app> {
                 storage: integration.frame.storage(),
                 gl: Some(gl),
                 get_proc_address: Some(&get_proc_address),
+                draw_device: glutin.draw_device(), // cullr patch
                 #[cfg(feature = "wgpu")]
                 wgpu_render_state: None,
                 raw_display_handle: window.display_handle().map(|h| h.as_raw()),
@@ -400,6 +464,10 @@ impl WinitApp for GlowWinitApp<'_> {
             );
             running.app.on_exit(Some(running.painter.borrow().gl()));
             running.painter.borrow_mut().destroy();
+            // cullr patch: the window's buffers and the software renderer go in order.
+            if running.glutin.borrow().cpu.is_some() {
+                running.glutin.borrow_mut().release_context();
+            }
         }
     }
 
@@ -583,6 +651,7 @@ impl GlowWinitRunning<'_> {
 
             let mut glutin = self.glutin.borrow_mut();
             let GlutinWindowContext {
+                cpu,
                 viewports,
                 current_gl_context,
                 not_current_gl_context,
@@ -592,13 +661,16 @@ impl GlowWinitRunning<'_> {
             let Some(window) = viewport.window.as_ref() else {
                 return Ok(EventResult::Wait);
             };
-            let Some(gl_surface) = viewport.gl_surface.as_ref() else {
-                return Ok(EventResult::Wait);
-            };
 
             let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
 
-            {
+            // cullr patch: the CPU has no window surface.
+            if let Some(cpu) = cpu {
+                cpu.begin_frame(current_gl_context.as_ref(), screen_size_in_pixels);
+            } else {
+                let Some(gl_surface) = viewport.gl_surface.as_ref() else {
+                    return Ok(EventResult::Wait);
+                };
                 frame_timer.pause();
                 change_gl_context(current_gl_context, not_current_gl_context, gl_surface);
                 frame_timer.resume();
@@ -641,6 +713,7 @@ impl GlowWinitRunning<'_> {
         glutin.remove_viewports_not_in(&viewport_output);
 
         let GlutinWindowContext {
+            cpu,
             viewports,
             current_gl_context,
             not_current_gl_context,
@@ -653,33 +726,54 @@ impl GlowWinitRunning<'_> {
 
         viewport.info.events.clear(); // they should have been processed
         let window = viewport.window.clone().unwrap();
-        let gl_surface = viewport.gl_surface.as_ref().unwrap();
+        let gl_surface = viewport.gl_surface.as_ref(); // cullr patch: `None` on the CPU
         let egui_winit = viewport.egui_winit.as_mut().unwrap();
 
         egui_winit.handle_platform_output(&window, platform_output);
 
         let clipped_primitives = integration.egui_ctx.tessellate(shapes, pixels_per_point);
 
-        {
-            // We may need to switch contexts again, because of immediate viewports:
-            frame_timer.pause();
-            change_gl_context(current_gl_context, not_current_gl_context, gl_surface);
-            frame_timer.resume();
-        }
-
         let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
         let mut swap_failed = false;
+        // cullr patch: when to repaint because this frame was not shown, and whether to draw it.
+        let mut retry_delay = None;
+        let mut draw = true;
+
+        if let Some(cpu) = cpu {
+            let ready = cpu.begin_frame(current_gl_context.as_ref(), screen_size_in_pixels);
+            let is_screenshot =
+                |action: &ActionRequested| matches!(action, ActionRequested::Screenshot(_));
+            draw = ready || viewport.actions_requested.iter().any(is_screenshot);
+        } else {
+            // We may need to switch contexts again, because of immediate viewports:
+            frame_timer.pause();
+            change_gl_context(
+                current_gl_context,
+                not_current_gl_context,
+                gl_surface.unwrap(),
+            );
+            frame_timer.resume();
+        }
 
         if !clear_before_update {
             painter.clear(screen_size_in_pixels, clear_color);
         }
 
-        painter.paint_and_update_textures(
-            screen_size_in_pixels,
-            pixels_per_point,
-            &clipped_primitives,
-            &textures_delta,
-        );
+        if draw {
+            painter.paint_and_update_textures(
+                screen_size_in_pixels,
+                pixels_per_point,
+                &clipped_primitives,
+                &textures_delta,
+            );
+        } else {
+            for (id, image_delta) in &textures_delta.set {
+                painter.set_texture(*id, image_delta);
+            }
+            for &id in &textures_delta.free {
+                painter.free_texture(id);
+            }
+        }
 
         {
             for action in viewport.actions_requested.drain() {
@@ -718,7 +812,20 @@ impl GlowWinitRunning<'_> {
             integration.post_rendering(&window);
         }
 
-        {
+        // cullr patch: the CPU copies the picture to the window.
+        if let Some(cpu) = cpu {
+            match cpu.present(painter.gl()) {
+                Ok(Presented::Shown) => {}
+                Ok(Presented::Busy(delay)) => retry_delay = Some(delay),
+                Err(PresentError::Failed(err)) => {
+                    log::warn!("Showing the window failed, retrying: {err}");
+                    swap_failed = true;
+                }
+                Err(PresentError::Disconnected(err)) => {
+                    return Err(egui_glow::PainterError::from(err).into());
+                }
+            }
+        } else {
             // vsync - don't count as frame-time:
             frame_timer.pause();
             profiling::scope!("swap_buffers");
@@ -732,11 +839,16 @@ impl GlowWinitRunning<'_> {
             // process fills VRAM, EGL reports EGL_BAD_ALLOC for the window's
             // buffers (most often right after a resize such as fullscreen).
             // The window stays usable, so retry instead of quitting the app.
-            if let Err(err) = gl_surface.swap_buffers(context) {
+            if let Err(err) = gl_surface.unwrap().swap_buffers(context) {
                 log::warn!("swap_buffers failed, retrying: {err}");
                 swap_failed = true;
             }
             frame_timer.resume();
+        }
+        // cullr patch:
+        integration.frame.draw_device.present_failed = swap_failed;
+        if swap_failed {
+            retry_delay = Some(SWAP_FAILURE_RETRY_DELAY);
         }
 
         // give it time to settle:
@@ -761,12 +873,25 @@ impl GlowWinitRunning<'_> {
         }
 
         if integration.should_close() {
-            Ok(EventResult::Exit)
-        } else if swap_failed {
-            Ok(EventResult::RepaintAt(
-                window.id(),
-                Instant::now() + SWAP_FAILURE_RETRY_DELAY,
-            ))
+            return Ok(EventResult::Exit);
+        }
+
+        // cullr patch: the frame is done, so its painter and context can be replaced.
+        if let Some(device) = integration.frame.draw_device.requested.take() {
+            let before = integration.frame.draw_device.device;
+            let change = draw_device::change(&mut glutin, &mut painter, event_loop, device);
+            integration.frame.draw_device.device = change.device;
+            integration.frame.gl = Some(painter.gl().clone());
+            drop(painter);
+            drop(glutin); // The app may register textures, and may need the lock for that.
+            app.draw_device_changed(&change, &mut integration.frame);
+            if change.device != before {
+                return Ok(EventResult::RepaintNext(window.id()));
+            }
+        }
+
+        if let Some(delay) = retry_delay {
+            Ok(EventResult::RepaintAt(window.id(), Instant::now() + delay))
         } else {
             Ok(EventResult::Wait)
         }
@@ -923,6 +1048,88 @@ fn change_gl_context(
     *current_gl_context = Some(not_current.make_current(gl_surface).unwrap());
 }
 
+/// cullr patch: this was a part of [`GlutinWindowContext::new`], as is the next function.
+fn config_template_builder(
+    native_options: &NativeOptions,
+) -> glutin::config::ConfigTemplateBuilder {
+    // convert native options to glutin options
+    let hardware_acceleration = match native_options.hardware_acceleration {
+        crate::HardwareAcceleration::Required => Some(true),
+        crate::HardwareAcceleration::Preferred => None,
+        crate::HardwareAcceleration::Off => Some(false),
+    };
+    // start building config for gl display
+    let config_template_builder = glutin::config::ConfigTemplateBuilder::new()
+        .prefer_hardware_accelerated(hardware_acceleration)
+        .with_depth_size(native_options.depth_buffer)
+        .with_stencil_size(native_options.stencil_buffer)
+        .with_transparency(native_options.viewport.transparent.unwrap_or(false));
+    // we don't know if multi sampling option is set. so, check if its more than 0.
+    if native_options.multisampling > 0 {
+        config_template_builder.with_multisampling(
+            native_options
+                .multisampling
+                .try_into()
+                .expect("failed to fit multisamples option of native_options into u8"),
+        )
+    } else {
+        config_template_builder
+    }
+}
+
+#[allow(unsafe_code)]
+fn create_gl_context(
+    gl_config: &glutin::config::Config,
+    raw_window_handle: Option<raw_window_handle::RawWindowHandle>,
+) -> Result<glutin::context::NotCurrentContext> {
+    // create gl context. if core context cannot be created, try gl es context as fallback.
+    let context_attributes =
+        glutin::context::ContextAttributesBuilder::new().build(raw_window_handle);
+    let fallback_context_attributes = glutin::context::ContextAttributesBuilder::new()
+        .with_context_api(glutin::context::ContextApi::Gles(None))
+        .build(raw_window_handle);
+
+    let gl_context_result = unsafe {
+        profiling::scope!("create_context");
+        gl_config
+            .display()
+            .create_context(gl_config, &context_attributes)
+    };
+
+    match gl_context_result {
+        Ok(it) => Ok(it),
+        Err(err) => {
+            log::warn!("Failed to create context using default context attributes {context_attributes:?} due to error: {err}");
+            log::debug!(
+                "Retrying with fallback context attributes: {fallback_context_attributes:?}"
+            );
+            Ok(unsafe {
+                gl_config
+                    .display()
+                    .create_context(gl_config, &fallback_context_attributes)?
+            })
+        }
+    }
+}
+
+/// cullr patch: like [`egui_glow::Painter::register_native_texture`], see
+/// [`GlutinWindowContext::native_textures`].
+fn register_native_texture(
+    painter: &mut egui_glow::Painter,
+    count: &Cell<u64>,
+    native: glow::Texture,
+) -> egui::TextureId {
+    let id = native_texture_id(count.get());
+    count.set(count.get() + 1);
+    painter.replace_native_texture(id, native);
+    id
+}
+
+/// cullr patch: the ids that [`egui_glow::Painter`] would use.
+fn native_texture_id(index: u64) -> egui::TextureId {
+    egui::TextureId::User((1 << 32) + index)
+}
+
 impl GlutinWindowContext {
     #[allow(unsafe_code)]
     unsafe fn new(
@@ -937,40 +1144,13 @@ impl GlutinWindowContext {
         // so prefer extensive logging to get all the help we can to debug issues.
 
         use glutin::prelude::*;
-        // convert native options to glutin options
-        let hardware_acceleration = match native_options.hardware_acceleration {
-            crate::HardwareAcceleration::Required => Some(true),
-            crate::HardwareAcceleration::Preferred => None,
-            crate::HardwareAcceleration::Off => Some(false),
-        };
-        let swap_interval = if native_options.vsync {
-            glutin::surface::SwapInterval::Wait(NonZeroU32::MIN)
-        } else {
-            glutin::surface::SwapInterval::DontWait
-        };
         /*  opengl setup flow goes like this:
             1. we create a configuration for opengl "Display" / "Config" creation
             2. choose between special extensions like glx or egl or wgl and use them to create config/display
             3. opengl context configuration
             4. opengl context creation
         */
-        // start building config for gl display
-        let config_template_builder = glutin::config::ConfigTemplateBuilder::new()
-            .prefer_hardware_accelerated(hardware_acceleration)
-            .with_depth_size(native_options.depth_buffer)
-            .with_stencil_size(native_options.stencil_buffer)
-            .with_transparency(native_options.viewport.transparent.unwrap_or(false));
-        // we don't know if multi sampling option is set. so, check if its more than 0.
-        let config_template_builder = if native_options.multisampling > 0 {
-            config_template_builder.with_multisampling(
-                native_options
-                    .multisampling
-                    .try_into()
-                    .expect("failed to fit multisamples option of native_options into u8"),
-            )
-        } else {
-            config_template_builder
-        };
+        let config_template_builder = config_template_builder(native_options);
 
         log::debug!("trying to create glutin Display with config: {config_template_builder:?}");
 
@@ -986,7 +1166,23 @@ impl GlutinWindowContext {
                 viewport_builder.clone(),
             )));
 
-        let (window, gl_config) = {
+        // cullr patch: `DisplayBuilder` can only panic if no config fits, which would leave no
+        // chance to fall back to the CPU.
+        let fallible_config = if native_options.cpu_fallback {
+            draw_device::find_gpu_config(event_loop, &config_template_builder)?
+        } else {
+            None
+        };
+
+        let (window, gl_config) = if let Some(gl_config) = fallible_config {
+            let window_attributes = egui_winit::create_winit_window_attributes(
+                egui_ctx,
+                event_loop,
+                viewport_builder.clone(),
+            );
+            let window = glutin_winit::finalize_window(event_loop, window_attributes, &gl_config)?;
+            (Some(window), gl_config)
+        } else {
             profiling::scope!("DisplayBuilder::build");
 
             display_builder
@@ -1022,33 +1218,46 @@ impl GlutinWindowContext {
         });
         log::debug!("creating gl context using raw window handle: {glutin_raw_window_handle:?}");
 
-        // create gl context. if core context cannot be created, try gl es context as fallback.
-        let context_attributes =
-            glutin::context::ContextAttributesBuilder::new().build(glutin_raw_window_handle);
-        let fallback_context_attributes = glutin::context::ContextAttributesBuilder::new()
-            .with_context_api(glutin::context::ContextApi::Gles(None))
-            .build(glutin_raw_window_handle);
+        let gl_context = create_gl_context(&gl_config, glutin_raw_window_handle)?;
 
-        let gl_context_result = unsafe {
-            profiling::scope!("create_context");
-            gl_config
-                .display()
-                .create_context(&gl_config, &context_attributes)
-        };
+        // cullr patch: the rest is split up, to share it with `draw_device`.
+        let mut slf = Self::with_window(
+            egui_ctx,
+            native_options,
+            viewport_builder,
+            window.map(Arc::new),
+            gl_config,
+            gl_context,
+        );
 
-        let gl_context = match gl_context_result {
-            Ok(it) => it,
-            Err(err) => {
-                log::warn!("Failed to create context using default context attributes {context_attributes:?} due to error: {err}");
-                log::debug!(
-                    "Retrying with fallback context attributes: {fallback_context_attributes:?}"
-                );
-                unsafe {
-                    gl_config
-                        .display()
-                        .create_context(&gl_config, &fallback_context_attributes)?
-                }
-            }
+        slf.initialize_window(ViewportId::ROOT, event_loop)?;
+
+        Ok(slf)
+    }
+
+    /// cullr patch: what draws the root window.
+    fn draw_device(&self) -> DrawDevice {
+        if self.cpu.is_some() {
+            DrawDevice::Cpu
+        } else {
+            DrawDevice::Gpu
+        }
+    }
+
+    /// cullr patch: the part of [`Self::new`] that needs a window and a context, but does not use
+    /// them.
+    fn with_window(
+        egui_ctx: &egui::Context,
+        native_options: &NativeOptions,
+        viewport_builder: ViewportBuilder,
+        window: Option<Arc<Window>>,
+        gl_config: glutin::config::Config,
+        gl_context: glutin::context::NotCurrentContext,
+    ) -> Self {
+        let swap_interval = if native_options.vsync {
+            glutin::surface::SwapInterval::Wait(NonZeroU32::MIN)
+        } else {
+            glutin::surface::SwapInterval::DontWait
         };
         let not_current_gl_context = Some(gl_context);
 
@@ -1073,7 +1282,7 @@ impl GlutinWindowContext {
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
                 gl_surface: None,
-                window: window.map(Arc::new),
+                window,
                 egui_winit: None,
             },
         );
@@ -1083,7 +1292,10 @@ impl GlutinWindowContext {
         // help us start from scratch again if we fail context creation and go back to preferEgl or try with different config etc..
         // https://github.com/emilk/egui/pull/2541#issuecomment-1370767582
 
-        let mut slf = Self {
+        Self {
+            cpu: None,
+            draw_options: draw_device::DrawOptions::new(native_options),
+            native_textures: Default::default(),
             egui_ctx: egui_ctx.clone(),
             swap_interval,
             gl_config,
@@ -1094,11 +1306,7 @@ impl GlutinWindowContext {
             max_texture_side: None,
             window_from_viewport,
             focused_viewport: Some(ViewportId::ROOT),
-        };
-
-        slf.initialize_window(ViewportId::ROOT, event_loop)?;
-
-        Ok(slf)
+        }
     }
 
     /// Create a surface, window, and winit integration for all viewports lacking any of that.
@@ -1124,6 +1332,12 @@ impl GlutinWindowContext {
         event_loop: &ActiveEventLoop,
     ) -> Result {
         profiling::function_scope!();
+
+        // cullr patch:
+        if self.cpu.is_some() && viewport_id != ViewportId::ROOT {
+            let err = "only the root window can be drawn on the CPU".to_owned();
+            return Err(egui_glow::PainterError::from(err).into());
+        }
 
         let viewport = self
             .viewports
@@ -1168,7 +1382,11 @@ impl GlutinWindowContext {
             )
         });
 
-        if viewport.gl_surface.is_none() {
+        // cullr patch:
+        if let Some(cpu) = &mut self.cpu {
+            cpu.set_window(window)
+                .map_err(egui_glow::PainterError::from)?;
+        } else if viewport.gl_surface.is_none() {
             log::debug!("Creating a gl_surface for viewport {viewport_id:?}");
 
             // surface attributes

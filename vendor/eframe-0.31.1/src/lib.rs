@@ -155,6 +155,12 @@ pub use {egui_wgpu, wgpu};
 
 mod epi;
 
+// cullr patch: move the window between the GPU and the CPU.
+#[cfg(all(feature = "glow", not(target_arch = "wasm32")))]
+mod draw_device;
+#[cfg(all(feature = "glow", not(target_arch = "wasm32")))]
+pub use draw_device::{DrawDevice, DrawDeviceChange};
+
 // Re-export everything in `epi` so `eframe` users don't have to care about what `epi` is:
 pub use epi::*;
 
