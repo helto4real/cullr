@@ -273,7 +273,7 @@ impl<'a> Thumb<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         decode::{DecodedImage, decode_rgba_cancellable},
@@ -607,8 +607,13 @@ mod tests {
         })
     }
 
+    /// The file a camera makes of `photo`.
+    pub(crate) fn photo_with(photo: &RgbaImage, thumb: &RgbaImage) -> Vec<u8> {
+        with_exif(&jpeg(photo), &exif(None, None, Some(&jpeg(thumb))))
+    }
+
     /// Compressed about as hard as cameras do it.
-    fn jpeg(image: &RgbaImage) -> Vec<u8> {
+    pub(crate) fn jpeg(image: &RgbaImage) -> Vec<u8> {
         let mut compressor = turbojpeg::Compressor::new().unwrap();
         compressor.set_quality(75).unwrap();
         compressor.set_subsamp(Subsamp::Sub2x2).unwrap();

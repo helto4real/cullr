@@ -22,7 +22,8 @@ an explicit confirmation step.
 - Uses linked FFmpeg libraries for video thumbnails and playback.
 - Decodes the thumbnails of the whole view in the background while the computer
   has nothing else to do, so that scrolling through thousands of files shows
-  pictures, not empty cells.
+  pictures, not empty cells. Until then, a photo shows the small picture its
+  camera stored in it, if there is one.
 - Keeps preview and thumbnail data in memory; it never writes image cache files,
   in the input directory or anywhere else.
 - Lets you queue media for deletion, inspect the queue, and confirm before

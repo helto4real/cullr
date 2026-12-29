@@ -45,6 +45,7 @@ use crate::{
     delete,
     draw_controller::DrawController,
     draw_policy::{CpuReason, Decision, Event as DrawEvent},
+    embedded_thumb::{self, EmbeddedThumb},
     gpu_monitor,
     refresh::{
         BrowserRefreshScope, MediaRefreshOutput, MediaRefreshScope, MediaStreamUpdate,
@@ -54,8 +55,8 @@ use crate::{
     scanner::{ScanOptions, scan_files},
     software_gl, sorter,
     state::{
-        AppState, BrowserEntry, BrowserEntryKind, BrowserPaneFocus, BrowserState, MediaEntry,
-        MediaKind, MediaMode, SortMode, ViewMode, ZoomMode,
+        AppState, BrowserEntry, BrowserEntryKind, BrowserPaneFocus, BrowserState, ImageKind,
+        MediaEntry, MediaKind, MediaMode, SortMode, ViewMode, ZoomMode,
     },
     thumb_fill,
     thumb_store::{self, Filled, Thumb, ThumbStore},
@@ -211,6 +212,9 @@ enum Variant {
     Fit,
     Original,
     Thumb,
+    /// The small picture a camera stored in the photo, for a grid cell that has
+    /// no thumbnail yet.
+    Embedded,
 }
 
 impl Variant {
@@ -218,8 +222,12 @@ impl Variant {
         match self {
             Variant::Fit => FIT_CAP,
             Variant::Original => u32::MAX,
-            Variant::Thumb => THUMB_CAP,
+            Variant::Thumb | Variant::Embedded => THUMB_CAP,
         }
+    }
+
+    fn is_preview(self) -> bool {
+        matches!(self, Variant::Fit | Variant::Original)
     }
 
     /// The longest edge a texture may have: the cap, bounded by the GPU's
@@ -248,6 +256,14 @@ impl TexKey {
             file_len: entry.file_len,
             modified: entry.modified,
             generation,
+        }
+    }
+
+    /// The same file as another variant.
+    fn with_variant(&self, variant: Variant) -> Self {
+        Self {
+            variant,
+            ..self.clone()
         }
     }
 }
@@ -431,6 +447,9 @@ fn work_on(
     }
     let mut decoded = None;
     let Some(result) = catch_decode_panic(claim.job, || {
+        if claim.key.variant == Variant::Embedded {
+            return Some(embedded_thumbnail(&claim.key, &claim.job));
+        }
         if let Some(result) = stored_thumbnail(&claim.key, &claim.job, thumbs) {
             return Some(result);
         }
@@ -481,6 +500,30 @@ fn fill_thumbnail(key: &TexKey, limit: usize, cancelled: &dyn Fn() -> bool) -> F
         Ok(Some(thumb)) => Filled::Thumb(thumb),
         _ if cancelled() => Filled::Cancelled,
         _ => Filled::GaveUp,
+    }
+}
+
+/// The result of a job for the picture a camera stored in a photo. That is small
+/// enough to do without a memory permit.
+fn embedded_thumbnail(key: &TexKey, job: &DecodeJob) -> DecodeResult {
+    let picture = embedded_thumb::read(&key.path)
+        .map(|EmbeddedThumb { image, source_size }| {
+            let (width, height) = capped_dimensions(image.dimensions(), THUMB_CAP);
+            let image = if (width, height) == image.dimensions() {
+                image
+            } else {
+                image::imageops::thumbnail(&image, width, height)
+            };
+            DecodedPicture {
+                pixels: color_image_from_rgba(&image),
+                source_size,
+            }
+        })
+        .ok_or_else(|| "no embedded thumbnail".to_owned());
+    DecodeResult {
+        job: *job,
+        picture,
+        _memory_permit: None,
     }
 }
 
@@ -689,7 +732,6 @@ impl TextureCache {
         })
     }
 
-    #[cfg(test)]
     fn contains(&self, key: &TexKey) -> bool {
         self.entries.contains(key)
     }
@@ -1948,7 +1990,7 @@ impl GuiApp {
 
     fn textures(&mut self, variant: Variant) -> &mut TextureCache {
         match variant {
-            Variant::Thumb => &mut self.thumbs,
+            Variant::Thumb | Variant::Embedded => &mut self.thumbs,
             Variant::Fit | Variant::Original => &mut self.previews,
         }
     }
@@ -2356,6 +2398,7 @@ impl GuiApp {
             .set_max_bytes(self.thumb_budget().max(cells * THUMB_MAX_BYTES));
         let size = self.decode_size(variant);
         let mut wanted = Vec::with_capacity(indices.len());
+        let mut embedded = Vec::new();
         // Least important first, so cached textures end up most recently used
         // in order of importance: the cache then evicts what is no longer
         // wanted first and the shown preview last.
@@ -2374,9 +2417,17 @@ impl GuiApp {
                     size,
                     is_urgent: position < visible,
                 };
+                if job.is_urgent
+                    && let Some(key) = self.wanted_embedded(&key)
+                {
+                    embedded.push((key, job));
+                }
                 wanted.push((key, job));
             }
         }
+        // Reading an embedded picture takes next to no time, so all of them go
+        // before the first thumbnail.
+        wanted.append(&mut embedded);
         wanted.reverse();
         wanted
     }
@@ -2405,6 +2456,19 @@ impl GuiApp {
             );
         }
         wanted
+    }
+
+    /// The key of the picture that may be embedded in a photo, if that would help
+    /// while its thumbnail `thumb` is decoded.
+    fn wanted_embedded(&mut self, thumb: &TexKey) -> Option<TexKey> {
+        if thumb.media_kind != MediaKind::Image(ImageKind::Jpeg)
+            || self.decoder.thumbs.contains(thumb)
+        {
+            return None;
+        }
+        let key = thumb.with_variant(Variant::Embedded);
+        let is_done = self.thumbs.get(&key).is_some() || self.failed.contains_key(&key);
+        (!is_done).then_some(key)
     }
 
     /// The visible cells, then the rows around them unless VRAM is short. Also
@@ -2476,10 +2540,23 @@ impl GuiApp {
             // A prefetch that finished after VRAM ran low would evict the
             // shown preview from the single-entry cache; drop it instead.
             if self.vram_pressure
-                && key.variant != Variant::Thumb
+                && key.variant.is_preview()
                 && result.job.index != self.state.current_index
             {
                 continue;
+            }
+            match key.variant {
+                // The thumbnail was faster.
+                Variant::Embedded if self.thumbs.contains(&key.with_variant(Variant::Thumb)) => {
+                    continue;
+                }
+                // Nothing needs what was embedded any more.
+                Variant::Thumb => {
+                    let embedded = key.with_variant(Variant::Embedded);
+                    self.thumbs.remove(&embedded);
+                    self.failed.remove(&embedded);
+                }
+                _ => {}
             }
             match result.picture {
                 Ok(DecodedPicture {
@@ -4442,14 +4519,17 @@ impl GuiApp {
         let explained = self.vram_failed.contains_key(key) || self.failed.contains_key(key);
         let cached = [key.variant]
             .into_iter()
-            .chain([Variant::Original, Variant::Fit, Variant::Thumb])
+            .chain([
+                Variant::Original,
+                Variant::Fit,
+                Variant::Thumb,
+                Variant::Embedded,
+            ])
             .filter(|variant| *variant == key.variant || !explained)
             .find_map(|variant| {
-                let key = TexKey {
-                    variant,
-                    ..key.clone()
-                };
-                self.textures(variant).get(&key).cloned()
+                self.textures(variant)
+                    .get(&key.with_variant(variant))
+                    .cloned()
             })?;
         let cap = key.variant.decode_cap(self.max_texture_side);
         let (width, height) = capped_dimensions(cached.source_size, cap);
@@ -4636,6 +4716,15 @@ impl GuiApp {
         self.last_visible_rows = shown;
     }
 
+    /// The thumbnail `key`, or the picture embedded in the photo until it is there.
+    fn cell_picture(&mut self, key: &TexKey) -> Option<egui::TextureHandle> {
+        if let Some(cached) = self.thumbs.get(key) {
+            return Some(cached.handle.clone());
+        }
+        let cached = self.thumbs.get(&key.with_variant(Variant::Embedded))?;
+        Some(cached.handle.clone())
+    }
+
     fn draw_cell(&mut self, ui: &mut egui::Ui, index: usize) {
         let Some(entry) = self.state.entries.get(index) else {
             return;
@@ -4652,7 +4741,7 @@ impl GuiApp {
             .active_video_for(&path)
             .and_then(|active| active.texture.as_ref())
             .cloned()
-            .or_else(|| self.thumbs.get(&key).map(|cached| cached.handle.clone()))
+            .or_else(|| self.cell_picture(&key))
         {
             let tex = handle.size_vec2();
             let scale = ((CELL - 8.0) / tex.x).min((CELL - 8.0) / tex.y);
@@ -6087,7 +6176,7 @@ fn resolve_input(input: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>)> {
 mod tests {
     use super::*;
     use crate::scanner::scan_directory;
-    use crate::state::{ImageKind, MediaEntry, SortMode, VideoKind};
+    use crate::state::{MediaEntry, SortMode, VideoKind};
     use clap::Parser;
     use flume::{Receiver, Sender};
     use std::{ffi::OsString, fs, sync::atomic::AtomicUsize};
@@ -7244,10 +7333,13 @@ mod tests {
         let (mut app, queue, ctx) = many_images_app(400, 0, ViewMode::Grid);
         let urgent = |app: &mut GuiApp| {
             frame_output(app, &ctx, true, 0.0);
-            let pending = queue.pending();
+            let mut pending = queue.pending();
+            let count = pending.len();
+            pending.retain(|(key, _)| key.variant != Variant::Embedded);
             let urgent = pending.iter().filter(|(_, job)| job.is_urgent);
             let urgent: Vec<_> = urgent.map(|(_, job)| job.index).collect();
             assert!(urgent.len() < pending.len(), "others are asked for too");
+            assert_eq!(count - pending.len(), urgent.len(), "embedded pictures");
             urgent
         };
 
@@ -7691,8 +7783,13 @@ mod tests {
         }
     }
 
+    /// The files to be decoded, in their order. Embedded pictures are only read.
     fn pending_indices(queue: &DecodeQueue<TexKey, DecodeJob, DecodeResult>) -> Vec<usize> {
-        queue.pending().iter().map(|(_, job)| job.index).collect()
+        let pending = queue.pending().into_iter();
+        pending
+            .filter(|(key, _)| key.variant != Variant::Embedded)
+            .map(|(_, job)| job.index)
+            .collect()
     }
 
     fn fit_key(app: &GuiApp, index: usize) -> TexKey {
@@ -7896,6 +7993,9 @@ mod tests {
             frame_output(app, &ctx, true, 0.0);
             while let Some(key) = work(app) {
                 let output = frame_output(app, &ctx, true, 0.0);
+                if key.variant == Variant::Embedded {
+                    continue;
+                }
                 let cached = app.thumbs.get(&key).unwrap();
                 let (_, delta) = output
                     .textures_delta
@@ -7921,6 +8021,73 @@ mod tests {
         fs::remove_file(logo).unwrap();
         assert!(show_all(&mut app) == decoded);
         assert!(app.failed.is_empty());
+    }
+
+    #[test]
+    fn a_picture_embedded_in_a_photo_fills_its_cell_until_the_thumbnail_is_there() {
+        let temp = tempdir().unwrap();
+        let photo = image::RgbaImage::from_pixel(800, 600, image::Rgba([200, 180, 160, 255]));
+        let small = image::imageops::thumbnail(&photo, 160, 120);
+        let entry = |name: &str, bytes: &[u8], kind| {
+            let path = temp.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            media_entry(path, MediaKind::Image(kind), 0)
+        };
+        let plain = embedded_thumb::tests::jpeg(&photo);
+        let with_small = embedded_thumb::tests::photo_with(&photo, &small);
+        let entries = vec![
+            entry("plain.jpg", &plain, ImageKind::Jpeg),
+            entry("camera.jpg", &with_small, ImageKind::Jpeg),
+            // Other files are not even opened for this.
+            entry("other.webp", &with_small, ImageKind::WebP),
+        ];
+        let mut app = GuiApp::new(app_state(entries, 0), None, true, false, PathBuf::new());
+        app.state.mode = ViewMode::Grid;
+        let queue = controlled_decode_queue(&mut app);
+        let ctx = egui::Context::default();
+        let key = |app: &GuiApp, index: usize, variant| {
+            TexKey::for_entry(&app.state.entries[index], variant, app.decode_generation)
+        };
+        let pending = || {
+            let pending = queue.pending().into_iter();
+            pending
+                .map(|(key, job)| (key.variant, job.index))
+                .collect::<Vec<_>>()
+        };
+        let camera = [Variant::Thumb, Variant::Embedded].map(|variant| key(&app, 1, variant));
+        let shown = |app: &mut GuiApp| app.cell_picture(&camera[0]).map(|handle| handle.size());
+
+        frame_output(&mut app, &ctx, true, 0.0);
+        let thumbs = [0, 1, 2].map(|index| (Variant::Thumb, index));
+        let embedded = [0, 1].map(|index| (Variant::Embedded, index));
+        assert_eq!(pending(), [&embedded[..], &thumbs].concat());
+        for _ in embedded {
+            work(&app).unwrap();
+        }
+        frame_output(&mut app, &ctx, true, 0.0);
+        assert_eq!(shown(&mut app), Some([160, 120]));
+        assert_eq!(app.thumbs.entries.len(), 1);
+        assert_eq!(pending(), thumbs, "looked for once");
+        let (_, size) = app
+            .cached_picture(&key(&app, 1, Variant::Fit))
+            .expect("shown in place of a preview too");
+        assert_eq!(size, egui::vec2(800.0, 600.0));
+
+        while work(&app).is_some() {}
+        // One that is read after all must not take the place of the thumbnail.
+        let job = DecodeJob { index: 1, ..WHOLE };
+        let late = embedded_thumbnail(&camera[1], &job);
+        queue.complete(camera[1].clone(), late);
+        frame_output(&mut app, &ctx, true, 0.0);
+        assert_eq!(shown(&mut app), Some([320, 240]));
+        assert!(!app.thumbs.contains(&camera[1]));
+        assert!(app.failed.keys().all(|key| key.variant == Variant::Thumb));
+
+        // The thumbnails in memory are as fast, and better.
+        app.thumbs = TextureCache::new(THUMB_CACHE_ENTRIES, THUMB_CACHE_BYTES);
+        app.failed.clear();
+        frame_output(&mut app, &ctx, true, 0.0);
+        assert!(!pending().contains(&(Variant::Embedded, 1)));
     }
 
     #[test]

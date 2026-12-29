@@ -85,9 +85,8 @@ The core safety and privacy invariants are:
   gives nothing when its shape says that it does not show the photo as it is now.
 
 `src/decode_media.rs`
-: Decodes the picture of any file, image or video. Every thumbnail that has to be
-  decoded comes through here, for the screen and in the background, so a faster
-  source than the whole file belongs here.
+: Decodes the picture of any file, image or video, for the screen and in the
+  background.
 
 `src/decode_budget.rs`
 : Reserves memory for decodes. The foreground never waits for what the background
@@ -158,6 +157,12 @@ Preview and thumbnail texture caches are bounded by both entry count and
 estimated RGBA bytes. The thumbnail budget grows when the grid on screen needs
 more, so visible cells never evict each other, and rows beyond the screen are
 not decoded while free VRAM is low.
+
+A visible cell whose photo has to be decoded first shows the small picture a
+camera embedded in the photo, if there is one. Reading it takes about 0.1 ms, so
+these reads go before all decodes, and only for JPEGs without a thumbnail in the
+store below. The picture shares the thumbnails' cache under a key of its own and
+is dropped when the thumbnail arrives.
 
 Behind the thumbnail textures is a store of compressed thumbnails in ordinary
 memory: JPEGs of quality 90 with colour in full resolution, about 25 KB each, or

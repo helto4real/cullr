@@ -16,8 +16,7 @@ use crate::{
 /// the picture, or `None` to give up. `None` also means it was cancelled.
 ///
 /// Thumbnails come through here too, those for the screen as well as those
-/// decoded in the background. A faster source for them than the whole file, such
-/// as the small picture a camera stores in it, belongs at the top.
+/// decoded in the background.
 pub(crate) fn decode_media<P>(
     path: &Path,
     kind: &MediaKind,

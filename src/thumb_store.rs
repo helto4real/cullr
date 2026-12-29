@@ -230,6 +230,10 @@ impl<K: Clone + Eq + Hash> ThumbStore<K> {
         }
     }
 
+    pub(crate) fn contains(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+
     /// Keep a thumbnail that was decoded for the user, if there is room or
     /// something less useful to drop.
     pub(crate) fn insert(&self, key: &K, thumb: Thumb) {
