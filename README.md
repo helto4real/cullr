@@ -20,8 +20,11 @@ an explicit confirmation step.
 - Uses libjpeg-turbo scaled decode for large JPEG previews, with other formats
   decoded through the Rust `image` crate, and scales both to size with SIMD.
 - Uses linked FFmpeg libraries for video thumbnails and playback.
-- Keeps preview and thumbnail data in memory; it does not write image cache
-  files into the input directory.
+- Decodes the thumbnails of the whole view in the background while the computer
+  has nothing else to do, so that scrolling through thousands of files shows
+  pictures, not empty cells.
+- Keeps preview and thumbnail data in memory; it never writes image cache files,
+  in the input directory or anywhere else.
 - Lets you queue media for deletion, inspect the queue, and confirm before
   files are removed.
 
@@ -295,7 +298,7 @@ notifications are coalesced while a read is pending and reconciled against the
 resulting view.
 
 When the window is unfocused, a running scan and EXIF time sorting pause and
-resume where they were when focus returns, other reads and image decodes are
+resume where they were when focus returns, other reads and all image decodes are
 cooperatively cancelled, texture uploads stop, and background repaint requests
 are suppressed. Other pending manual requests are retried when focus returns.
 Focus loss also
@@ -341,11 +344,23 @@ and intentionally clears the entire delete queue. Decoded thumbnails and
 previews of files whose size and modification time are unchanged are kept
 across rescans.
 
-Decoded textures are handed to the GPU in byte-budgeted batches, so a
-screenful of thumbnails arrives in a frame or two while a large preview gets a
-frame of its own. Decoding uses every core but one. A video thumbnail reserves
-decode memory for its stream's native frames once the file is open, instead
-of the whole budget, so videos no longer hold up image decodes.
+Decoded textures are handed to the GPU in byte-budgeted batches, so a screenful
+of thumbnails arrives in a frame or two while a large preview gets a frame of
+its own. Grid cells on screen are decoded on every core but one, and previews
+and the rows around the screen on at most 12. A video thumbnail reserves decode
+memory for its stream's native frames once the file is open, instead of the
+whole budget, so videos no longer hold up image decodes.
+
+Every decoded thumbnail is also kept in ordinary memory as a small JPEG of
+about 25 KB, or losslessly if it is transparent, so scrolling back does not
+read the file again. Once a folder has been scanned and everything on screen is
+there, `cullr` decodes the remaining thumbnails too, nearest first, until all
+are there or the memory set aside for them is used up: 1/64 of the computer's
+memory, but at least 64 MiB and at most 512 MiB, which is enough for about
+20,000 files. This work runs at the lowest priority, so that other programs come
+first, and pauses while the window is unfocused, a video plays or something on
+screen is still missing. Thumbnails of files that are deleted or changed while
+they are shown are dropped, and nothing is written to disk.
 
 A UI frame that takes longer than 100 ms is logged to stderr at `warn` level,
 which is shown by default, with the time each phase of the frame took.
@@ -385,8 +400,8 @@ cargo test --locked -p eframe
 cargo build --release --locked
 ```
 
-The tests cover scanning, sorting, decode sizing, video first-frame decode,
-delete safety, and the dry-run delete path.
+The tests cover scanning, sorting, decode sizing, stored thumbnails, video
+first-frame decode, delete safety, and the dry-run delete path.
 
 Measure image decoding, thumbnail throughput, video playback and scanning, and
 compare the results before and after a change:

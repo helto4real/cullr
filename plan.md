@@ -13,8 +13,8 @@ after confirmation.
 
 The core safety and privacy invariants are:
 
-- Decoded previews and thumbnails stay in memory; input directories receive no
-  cache files.
+- Decoded previews and thumbnails stay in memory, also those kept compressed;
+  they are never written to disk, in input directories or elsewhere.
 - Directory scans and the browser skip symlinks.
 - Direct file and multi-file launches reject symlinks before canonicalization.
 - A rescan clears the delete queue once its new view starts to show, so a
@@ -84,9 +84,27 @@ The core safety and privacy invariants are:
   header alone. Turns it upright and cuts away the black bars it may have, and
   gives nothing when its shape says that it does not show the photo as it is now.
 
+`src/decode_media.rs`
+: Decodes the picture of any file, image or video. Every thumbnail that has to be
+  decoded comes through here, for the screen and in the background, so a faster
+  source than the whole file belongs here.
+
+`src/decode_budget.rs`
+: Reserves memory for decodes. The foreground never waits for what the background
+  holds.
+
 `src/decode_queue.rs`
 : Holds the prioritised decode jobs and their finished results between the UI
   and the decode workers. Free of egui types.
+
+`src/thumb_store.rs`
+: Keeps compressed thumbnails of the whole collection in memory, and decides which
+  one to decode next in the background and which ones make room. Free of egui
+  types.
+
+`src/thumb_fill.rs` and `src/thread_priority.rs`
+: Decode in the background what the store lacks, on threads that yield to every
+  other program.
 
 `src/video.rs`
 : Uses linked FFmpeg libraries for thumbnails and playback, applies sample
@@ -120,26 +138,61 @@ The core safety and privacy invariants are:
 
 ## Decode and cache model
 
-Image/video thumbnail work runs on a small worker pool. Every frame the UI
+Image/video thumbnail work runs on a worker pool. At most 12 workers take any
+job. On a machine with more cores, the rest but one have a worker that takes
+only the visible grid cells, for which the user is waiting. Every frame the UI
 states all it wants decoded, most important first, and that list replaces what
 is still pending. Rapid navigation therefore leaves no obsolete work behind, and
 a free worker always takes the most important job: the shown preview, then its
-neighbours; or the visible grid cells, then the rows around them. Both favour the
-direction of movement. Decodes already running finish and are cached. A file is
-never decoded twice at once, nor again while its result waits to be uploaded.
-Workers stop taking jobs while enough results wait, which bounds decoded RGBA
-buffers, and the shown preview's result is uploaded before others.
+neighbours; or the visible grid cells, then the rows around them. Both favour
+the direction of movement. Decodes already running finish and are cached. A file
+is never decoded twice at once, nor again while its result waits to be uploaded.
+Workers stop taking jobs while as many bytes of results wait as two frames can
+upload, which bounds decoded RGBA buffers, and the shown preview's result is
+uploaded before others.
 
 Losing focus or loading another view cancels the work: it starts a new epoch, and
 results from an older epoch are discarded.
 
 Preview and thumbnail texture caches are bounded by both entry count and
 estimated RGBA bytes. The thumbnail budget grows when the grid on screen needs
-more, so visible cells never evict each other, and rows beyond the screen are not
-decoded while free VRAM is low. Fit-mode previews prefetch up to eight nearby entries, as
-many as the preview cache holds beside the shown one, without wrapping around the
-ends of the list. Original-pixel mode decodes only the current entry because a
-single source image can already be hundreds of megabytes.
+more, so visible cells never evict each other, and rows beyond the screen are
+not decoded while free VRAM is low.
+
+Behind the thumbnail textures is a store of compressed thumbnails in ordinary
+memory: JPEGs of quality 90 with colour in full resolution, about 25 KB each, or
+lossless QOI for pictures with transparency. A worker compresses each thumbnail
+after it has handed the result to the UI, and looks in the store before it
+decodes a file. Unpacking takes about 0.25 ms. The store has the same keys as
+the textures and is limited to 1/64 of the computer's memory, between 64 and 512
+MiB.
+
+Once a scan is complete the store knows the files of the view in order. While
+the UI wants nothing decoded, up to four threads decode the thumbnails it lacks,
+nearest to the screen first in both directions. When it is full, thumbnails of
+other views make room first, then the farthest ones, but never for one that is
+farther away; so the work ends however many files there are. A file that fails,
+or needs more memory than the background may use, is not tried again there.
+Thumbnails of files that were deleted or changed in the view are dropped, and
+those of a view the user left stay while there is room. The threads make no
+textures and do not wake the UI. They take no new work while the user waits for
+something, a video plays, or a scan runs. Losing focus, pausing a video and
+loading another view also stop what is under way.
+
+These threads have the lowest priority there is (`SCHED_IDLE` on Linux,
+background mode on Windows), so on a busy machine one may stand still for long
+at any point. Nothing in the foreground may wait for that. Such a thread
+therefore takes no lock that others need: an ordinary thread beside it fetches
+its work, reserves its memory and stores its result. The background's memory, at
+most an eighth of the decode budget, does not count against the foreground, and
+a file that is needed on screen is decoded there even if the background is busy
+with it. Elsewhere, where no such priority is set, a single ordinary thread does
+this work.
+
+Fit-mode previews prefetch up to eight nearby entries, as many as the preview
+cache holds beside the shown one, without wrapping around the ends of the list.
+Original-pixel mode decodes only the current entry because a single source image
+can already be hundreds of megabytes.
 
 While the wanted preview variant is decoded, the best other texture of the same
 file is drawn in its place. Every cached texture carries the picture's full
@@ -163,8 +216,9 @@ pane shrinks, larger textures stay.
 
 The vendored `eframe` can hand the open window over between the GPU and the CPU
 (see `vendor/README.md`). Every texture moves along, so the caches are first cut
-down to what is on screen; the rest is decoded again. The GPU's OpenGL context is
-closed, since NVIDIA's driver returns the VRAM only then.
+down to what is on screen; the rest is unpacked from the store or decoded again.
+The GPU's OpenGL context is closed, since NVIDIA's driver returns the VRAM only
+then.
 
 cullr leaves the GPU for two kinds of reasons. When another program or a failure
 drives it out, it returns only after a calm period, which doubles if it is driven
@@ -219,10 +273,10 @@ cargo test --locked --all-targets
 cargo build --release --locked
 ```
 
-Tests cover CLI resolution, scanning/filtering, MPEG-TS detection, browser state,
-sorting, decode sizing/orientation, queue navigation, rescan invalidation,
-deletion safety, FFmpeg first-frame decoding, sample-aspect correction, and
-dry-run deletion.
+Tests cover CLI resolution, scanning/filtering, MPEG-TS detection, browser
+state, sorting, decode sizing/orientation, the order and limits of stored
+thumbnails, queue navigation, rescan invalidation, deletion safety, FFmpeg
+first-frame decoding, sample-aspect correction, and dry-run deletion.
 
 ## Release maintenance
 
