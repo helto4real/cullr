@@ -9,7 +9,7 @@ use std::{path::Path, sync::OnceLock};
 
 use anyhow::{Context, Result, anyhow};
 use fast_image_resize::{FilterType, MulDiv, ResizeAlg, ResizeOptions, Resizer};
-use image::{ColorType, DynamicImage, ImageFormat, buffer::ConvertBuffer};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, buffer::ConvertBuffer};
 
 use crate::metadata::{apply_orientation, read_exif_metadata};
 
@@ -81,18 +81,11 @@ fn physical_memory_bytes() -> Option<u64> {
 /// work, so parallel workers cannot each materialize a maximum-sized image at
 /// the same time.
 pub(crate) fn estimated_color_image_decode_bytes(path: &Path, cap: u32) -> Result<usize> {
-    let limit = decode_memory_limit();
-    let (decode_bytes, output_bytes) = estimate_image_decode(path, cap, limit)?;
-    let conversion_bytes = output_bytes
-        .checked_mul(2)
-        .filter(|bytes| *bytes <= limit)
-        .ok_or(DecodeSafetyLimit { limit })?;
-    Ok(decode_bytes.max(conversion_bytes))
+    estimate_image_decode(path, cap, decode_memory_limit())
 }
 
-/// Conservatively estimate the peak bytes a decode may retain, returned with
-/// the size of the RGBA output alone.
-fn estimate_image_decode(path: &Path, cap: u32, limit: usize) -> Result<(usize, usize)> {
+/// [`estimated_color_image_decode_bytes`], failing if it exceeds `limit`.
+fn estimate_image_decode(path: &Path, cap: u32, limit: usize) -> Result<usize> {
     let encoded_bytes = std::fs::metadata(path)
         .ok()
         .and_then(|metadata| usize::try_from(metadata.len()).ok())
@@ -104,52 +97,79 @@ fn estimate_image_decode(path: &Path, cap: u32, limit: usize) -> Result<(usize, 
     let reader = image::ImageReader::open(path)
         .ok()
         .and_then(|reader| reader.with_guessed_format().ok());
-    let format = reader.as_ref().and_then(image::ImageReader::format);
-    let Some((width, height)) = reader.and_then(|reader| reader.into_dimensions().ok()) else {
-        return Ok((limit, 0));
+    let is_jpeg = reader.as_ref().and_then(image::ImageReader::format) == Some(ImageFormat::Jpeg);
+    let Some(decoder) = reader.and_then(|reader| reader.into_decoder().ok()) else {
+        return Ok(limit);
     };
+    let (size, color) = (decoder.dimensions(), decoder.color_type());
 
-    let (target_width, target_height) = if cap == u32::MAX {
-        (width, height)
+    let peak = if is_jpeg {
+        jpeg_peak_bytes(encoded_bytes, size, cap)
     } else {
-        capped_dimensions((width, height), cap)
+        image_crate_peak_bytes(encoded_bytes, size, color, cap)
     };
-    let output_bytes = if matches!(format, Some(ImageFormat::Jpeg)) {
-        let factor = pick_scaling_factor((width, height), cap);
-        factor
-            .scale(width as usize)
-            .checked_mul(factor.scale(height as usize))
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or(DecodeSafetyLimit { limit })?
-    } else {
-        (target_width as usize)
-            .checked_mul(target_height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or(DecodeSafetyLimit { limit })?
-    };
-    let retained_bytes = if matches!(format, Some(ImageFormat::Jpeg)) {
-        0
-    } else {
-        (width as usize)
-            .checked_mul(height as usize)
-            // The image crate may retain 16-bit RGBA source pixels while it
-            // creates the capped 8-bit RGBA output.
-            .and_then(|pixels| pixels.checked_mul(8))
-            .ok_or(DecodeSafetyLimit { limit })?
-    };
-
-    Ok((
-        checked_decode_reservation([encoded_bytes, retained_bytes, output_bytes], limit)?,
-        output_bytes,
-    ))
+    Ok(peak
+        .filter(|bytes| *bytes <= limit)
+        .ok_or(DecodeSafetyLimit { limit })?)
 }
 
-fn checked_decode_reservation(parts: [usize; 3], limit: usize) -> Result<usize> {
-    parts
-        .into_iter()
-        .try_fold(0usize, usize::checked_add)
-        .filter(|bytes| *bytes <= limit)
-        .ok_or_else(|| DecodeSafetyLimit { limit }.into())
+/// Peak bytes of a JPEG decode by libjpeg-turbo. `None` if they overflow. Not
+/// counted are its coefficients for a progressive file, nor the full-size decode
+/// by the `image` crate that a file it rejects falls back to.
+fn jpeg_peak_bytes(encoded_bytes: usize, (width, height): (u32, u32), cap: u32) -> Option<usize> {
+    let factor = pick_scaling_factor((width, height), cap);
+    let decoded = (
+        factor.scale(width as usize) as u32,
+        factor.scale(height as usize) as u32,
+    );
+    let decoding = encoded_bytes.checked_add(image_bytes(decoded, 4)?)?;
+    Some(decoding.max(display_peak_bytes(decoded, ColorType::Rgba8, cap)?))
+}
+
+/// Peak bytes of a decode by the `image` crate. `None` if they overflow.
+fn image_crate_peak_bytes(
+    encoded_bytes: usize,
+    size: (u32, u32),
+    color: ColorType,
+    cap: u32,
+) -> Option<usize> {
+    // Some decoders assemble the picture in a buffer of their own, in up to four
+    // bytes per pixel, before they fill the one they return.
+    let decoding = image_bytes(size, usize::from(color.bytes_per_pixel()) + 4)?;
+    let decoding = encoded_bytes.checked_add(decoding)?;
+    Some(decoding.max(display_peak_bytes(size, color, cap)?))
+}
+
+/// Peak bytes of turning a decoded image into the egui texture input, which
+/// frees what each step started from. `None` if they overflow.
+fn display_peak_bytes(size: (u32, u32), color: ColorType, cap: u32) -> Option<usize> {
+    let shown = capped_dimensions(size, cap);
+    let mut bytes_per_pixel = usize::from(color.bytes_per_pixel());
+    let mut peak = 0;
+    if shown != size {
+        if shrinks_as_rgba8(color) {
+            peak = image_bytes(size, bytes_per_pixel + 4)?;
+            bytes_per_pixel = 4;
+        }
+        // The resize goes one axis at a time, by way of an image that has the
+        // new size along only one of them.
+        let halfway = image_bytes((size.0, shown.1), bytes_per_pixel)?
+            .max(image_bytes((shown.0, size.1), bytes_per_pixel)?);
+        let resizing = image_bytes(size, bytes_per_pixel)?
+            .checked_add(halfway)?
+            .checked_add(image_bytes(shown, bytes_per_pixel)?)?;
+        peak = peak.max(resizing);
+    }
+    // Rotating makes a copy, and so do the conversions to RGBA and to the
+    // texture input. Whether the image is rotated is not known here.
+    let copying = image_bytes(shown, bytes_per_pixel.max(4))?.checked_mul(2)?;
+    Some(peak.max(copying))
+}
+
+fn image_bytes((width, height): (u32, u32), bytes_per_pixel: usize) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(bytes_per_pixel)
 }
 
 /// An image decoded for display.
@@ -385,9 +405,8 @@ fn decode_jpeg_scaled(
     let buffer_len = width
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(4))
-        .filter(|bytes| *bytes <= limit)
+        .filter(|bytes| *bytes <= limit.saturating_sub(data.len()))
         .ok_or(DecodeSafetyLimit { limit })?;
-    checked_decode_reservation([data.len(), 0, buffer_len], limit)?;
     let mut image = turbojpeg::Image {
         pixels: vec![0u8; buffer_len],
         width,
@@ -440,6 +459,10 @@ fn pick_scaling_factor((width, height): (u32, u32), cap: u32) -> turbojpeg::Scal
 mod tests {
     use super::*;
     use image::{Luma, Rgb, Rgba, imageops::FilterType::Triangle};
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
 
     #[test]
     fn orienting_after_a_square_capped_resize_gives_the_same_dimensions() {
@@ -678,15 +701,68 @@ mod tests {
 
     #[test]
     fn accepts_a_large_16_bit_image_within_the_limit() {
-        // An 8000 px 16-bit RGBA TIFF (file + retained source + RGBA output)
-        // stays well below the limit of a machine with 8 GiB of memory.
+        // An uncompressed 8000 px 16-bit RGBA TIFF stays well below the limit of
+        // a machine with 8 GiB of memory.
         let limit = decode_memory_limit_for(Some(8 * 1024 * MIB as u64));
         let file = 8000 * 8000 * 8;
-        let retained = 8000 * 8000 * 8;
-        let output = 8000 * 8000 * 4;
+        for cap in [320, 3840, u32::MAX] {
+            let peak = image_crate_peak_bytes(file, (8000, 8000), ColorType::Rgba16, cap).unwrap();
 
-        assert!(checked_decode_reservation([file, retained, output], limit).is_ok());
-        assert!(checked_decode_reservation([file, retained, output], 512 * MIB).is_err());
+            assert!((512 * MIB..limit).contains(&peak), "{peak} at {cap}");
+        }
+    }
+
+    #[test]
+    fn an_image_too_large_to_count_exceeds_every_limit() {
+        let size = (u32::MAX, u32::MAX);
+        assert_eq!(
+            image_crate_peak_bytes(0, size, ColorType::Rgba32F, u32::MAX),
+            None
+        );
+    }
+
+    #[test]
+    fn the_estimate_covers_the_peak_of_the_decode_and_the_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = image::ImageBuffer::from_fn(800, 600, |x, y| Rgb(picture(x, y)));
+        let image = DynamicImage::ImageRgb16(image);
+        let mut paths = Vec::new();
+        let mut save = |image: DynamicImage, extension: &str| {
+            let path = dir.path().join(format!("{}.{extension}", paths.len()));
+            image.save(&path).unwrap();
+            paths.push(path);
+        };
+        save(image.to_luma8().into(), "png");
+        save(image.to_rgb8().into(), "png");
+        save(image.to_rgba8().into(), "png");
+        save(image.to_rgba16().into(), "png");
+        save(image.to_rgb8().into(), "webp");
+        save(image.to_rgb8().into(), "gif");
+        save(image.to_rgb32f().into(), "tiff");
+        for orientation in [1, 3, 5, 6] {
+            let path = dir.path().join(format!("{orientation}.jpg"));
+            write_jpeg(&path, 800, 600);
+            set_exif_orientation(&path, orientation);
+            paths.push(path);
+        }
+
+        for path in paths {
+            for cap in [70, 400, 730, u32::MAX] {
+                let peak = peak_allocated_bytes(|| {
+                    let image = decode_rgba_capped(&path, cap).unwrap();
+                    let size = [image.width() as usize, image.height() as usize];
+                    eframe::egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+                });
+                let estimate = estimated_color_image_decode_bytes(&path, cap).unwrap();
+
+                // Tables and I/O buffers do not grow with the area.
+                assert!(
+                    peak <= estimate + MIB / 8,
+                    "{} at {cap}: {peak} bytes, estimated {estimate}",
+                    path.display()
+                );
+            }
+        }
     }
 
     #[test]
@@ -770,6 +846,68 @@ mod tests {
         image::codecs::jpeg::JpegEncoder::new(&mut file)
             .encode_image(&image)
             .unwrap();
+    }
+
+    thread_local! {
+        /// Bytes this thread holds, and the most it has held. A test may free
+        /// what another thread allocated, so the first can be negative.
+        static ALLOCATED: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// The system allocator, counting per thread because tests run in parallel.
+    /// Memory allocated inside C libraries is not seen.
+    struct CountingAllocator;
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    fn count_allocation(change: isize) {
+        // Fails while a thread is being torn down, which no test measures.
+        let _ = ALLOCATED.try_with(|allocated| {
+            let (current, peak) = allocated.get();
+            let current = current + change;
+            allocated.set((current, peak.max(current)));
+        });
+    }
+
+    // SAFETY: every call is passed on unchanged to the system allocator, and
+    // counting neither allocates nor panics.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count_allocation(layout.size() as isize);
+            // SAFETY: the caller upholds the contract.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count_allocation(layout.size() as isize);
+            // SAFETY: the caller upholds the contract.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            count_allocation(-(layout.size() as isize));
+            // SAFETY: the caller upholds the contract.
+            unsafe { System.dealloc(pointer, layout) }
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            count_allocation(size as isize - layout.size() as isize);
+            // SAFETY: the caller upholds the contract.
+            unsafe { System.realloc(pointer, layout, size) }
+        }
+    }
+
+    /// The most bytes `run` holds at once on top of what is held already.
+    fn peak_allocated_bytes(run: impl FnOnce()) -> usize {
+        let before = ALLOCATED.with(|allocated| {
+            let (current, _) = allocated.get();
+            allocated.set((current, current));
+            current
+        });
+        run();
+        let (_, peak) = ALLOCATED.with(Cell::get);
+        (peak - before) as usize
     }
 
     /// Smooth areas, sharp edges and fine detail, in 16 bits per channel.

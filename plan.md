@@ -71,7 +71,8 @@ The core safety and privacy invariants are:
 : Decodes images. JPEGs use libjpeg-turbo scaled decoding (1/2, 1/4 or 1/8)
   that still covers the aspect-preserving target; other formats use the `image`
   crate. `fast_image_resize` does the rest of the scaling, weighting colours by
-  alpha, and EXIF orientation is applied last.
+  alpha, and EXIF orientation is applied last. Also estimates the peak memory of
+  all this, which the workers reserve before they start.
 
 `src/decode_queue.rs`
 : Holds the prioritised decode jobs and their finished results between the UI
