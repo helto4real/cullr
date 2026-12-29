@@ -86,7 +86,6 @@ const THUMB_CACHE_BYTES: usize = 192 * 1024 * 1024;
 const THUMB_CACHE_PRESSURE_BYTES: usize = 64 * 1024 * 1024;
 /// The largest a thumbnail texture can be: a square one.
 const THUMB_MAX_BYTES: usize = (THUMB_CAP * THUMB_CAP * 4) as usize;
-const DECODE_RESULT_CAPACITY: usize = 32;
 /// Decoded textures handed to egui per frame. egui uploads every texture a
 /// frame creates before presenting it, so uploads are paced by bytes (a
 /// screenful of thumbnails fits in one frame; a large preview gets a frame
@@ -94,6 +93,10 @@ const DECODE_RESULT_CAPACITY: usize = 32;
 /// per frame, however large, so a big preview is never starved.
 const UPLOAD_BYTES_PER_FRAME: usize = 32 * 1024 * 1024;
 const UPLOAD_TIME_PER_FRAME: Duration = Duration::from_millis(4);
+/// Workers pause while this many bytes of decoded pictures wait for the UI. What
+/// two frames can upload never leaves a frame short of thumbnails: those that are
+/// only unpacked come faster than the UI paints.
+const DECODE_RESULT_BYTES: usize = 2 * UPLOAD_BYTES_PER_FRAME;
 /// Grid cell edge in points.
 const CELL: f32 = 168.0;
 /// Extra grid rows to decode above/below the viewport for smooth scrolling.
@@ -265,6 +268,14 @@ struct DecodeResult {
     _memory_permit: Option<DecodeMemoryPermit>,
 }
 
+impl DecodeResult {
+    fn bytes(&self) -> usize {
+        self.picture
+            .as_ref()
+            .map_or(0, |picture| picture.pixels.pixels.len().saturating_mul(4))
+    }
+}
+
 #[derive(Debug)]
 struct DecodedPicture {
     pixels: egui::ColorImage,
@@ -320,9 +331,11 @@ impl DecodeService {
 
     fn without_workers() -> Self {
         Self {
-            queue: Arc::new(DecodeQueue::new(DECODE_RESULT_CAPACITY, |job| {
-                job.is_urgent
-            })),
+            queue: Arc::new(DecodeQueue::new(
+                DECODE_RESULT_BYTES,
+                DecodeResult::bytes,
+                |job| job.is_urgent,
+            )),
             submitted: None,
             thumbs: Arc::new(ThumbStore::new(thumb_store::memory_limit())),
             memory_budget: DecodeMemoryBudget::new(decode_memory_limit()),

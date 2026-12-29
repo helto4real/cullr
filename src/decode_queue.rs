@@ -41,6 +41,7 @@ pub(crate) struct DecodeQueue<K, J, R> {
     /// decode reads it without the lock to notice that it was cancelled.
     epoch: AtomicU64,
     result_capacity: usize,
+    result_size: fn(&R) -> usize,
 }
 
 struct State<K, J, R> {
@@ -56,10 +57,14 @@ struct State<K, J, R> {
 }
 
 impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
-    /// Workers stop taking jobs while `result_capacity` results wait for the
-    /// UI, which bounds the decoded images in memory to those plus one per
-    /// worker.
-    pub(crate) fn new(result_capacity: usize, is_urgent: fn(&J) -> bool) -> Self {
+    /// Workers stop taking jobs while results of `result_capacity` or more,
+    /// measured by `result_size`, wait for the UI. That bounds the decoded images
+    /// in memory to about those plus one per worker.
+    pub(crate) fn new(
+        result_capacity: usize,
+        result_size: fn(&R) -> usize,
+        is_urgent: fn(&J) -> bool,
+    ) -> Self {
         Self {
             state: Mutex::new(State {
                 pending: VecDeque::new(),
@@ -73,6 +78,7 @@ impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
             is_urgent,
             epoch: AtomicU64::new(0),
             result_capacity,
+            result_size,
         }
     }
 
@@ -147,7 +153,7 @@ impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
     fn claim(&self, state: &mut State<K, J, R>, work: Work) -> Option<Claim<'_, K, J, R>> {
         // Waiting here, not when delivering, leaves every finished result
         // where the UI can pick the one it needs first.
-        if state.results.len() >= self.result_capacity {
+        if self.is_full(state) {
             return None;
         }
         // A pending key can still be running only if that decode was
@@ -166,6 +172,11 @@ impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
         })
     }
 
+    fn is_full(&self, state: &State<K, J, R>) -> bool {
+        let sizes = state.results.iter().map(|(_, r)| (self.result_size)(r));
+        sizes.sum::<usize>() >= self.result_capacity
+    }
+
     /// Collect a finished result: the first one `prefer` accepts, otherwise
     /// the oldest.
     pub(crate) fn next_result(&self, prefer: impl Fn(&K) -> bool) -> Option<(K, R)> {
@@ -175,7 +186,7 @@ impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
             .iter()
             .position(|(key, _)| prefer(key))
             .unwrap_or(0);
-        let was_full = state.results.len() >= self.result_capacity;
+        let was_full = self.is_full(&state);
         let (key, result) = state.results.remove(index)?;
         state.awaited.remove(&key);
         if was_full {
@@ -269,7 +280,7 @@ mod tests {
     type Queue = DecodeQueue<&'static str, u32, String>;
 
     fn queue() -> Queue {
-        DecodeQueue::new(2, is_urgent)
+        DecodeQueue::new(2, |_| 1, is_urgent)
     }
 
     /// The jobs here are numbers; these stand for urgent ones.
@@ -323,7 +334,7 @@ mod tests {
 
     #[test]
     fn a_worker_for_urgent_jobs_takes_nothing_else() {
-        let queue = DecodeQueue::<&str, u32, String>::new(8, is_urgent);
+        let queue = DecodeQueue::<&str, u32, String>::new(8, |_| 1, is_urgent);
         queue.submit(&[("a", URGENT), ("b", 0), ("c", URGENT), ("d", 0)]);
 
         // The most important ones first, as for any worker.
@@ -423,6 +434,22 @@ mod tests {
     }
 
     #[test]
+    fn results_count_by_their_size() {
+        let queue = DecodeQueue::<&str, u32, String>::new(4, String::len, is_urgent);
+        submit(&queue, &["a", "b", "c", "d"]);
+        for result in ["", "xxx", "xxxxx"] {
+            assert!(queue.try_take().unwrap().finish(result.to_owned()));
+        }
+
+        assert!(queue.try_take().is_none());
+        assert_eq!(next(&queue), Some("a"));
+        assert_eq!(next(&queue), Some("b"));
+        assert!(queue.try_take().is_none(), "one of any size fits");
+        assert_eq!(next(&queue), Some("c"));
+        assert_eq!(queue.try_take().unwrap().key, "d");
+    }
+
+    #[test]
     fn the_preferred_result_is_collected_before_older_ones() {
         let queue = queue();
         for key in ["a", "b", "c"] {
@@ -456,7 +483,7 @@ mod tests {
     /// random.
     #[test]
     fn waiting_workers_wake_for_work_room_and_close() {
-        let queue = Arc::new(DecodeQueue::<&str, u32, String>::new(1, is_urgent));
+        let queue = Arc::new(DecodeQueue::<&str, u32, String>::new(1, |_| 1, is_urgent));
         let worker = |queue: &Arc<Queue>, work: Work| {
             let queue = Arc::clone(queue);
             thread::spawn(move || {
