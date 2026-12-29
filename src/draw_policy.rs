@@ -205,9 +205,15 @@ impl DrawPolicy {
         }
     }
 
-    /// When to observe the next reading at the latest: it then ends the stay in
-    /// the background, if the window keeps the focus until then.
+    /// When to observe the next reading, if the usual interval is too long: the
+    /// first that can end the stay in the background.
     pub(crate) fn reading_due(&self) -> Option<Instant> {
+        self.background_ends_at()
+            .filter(|end| self.last_reading.is_none_or(|last| last < *end))
+    }
+
+    /// From when on the window counts as used again, if it keeps the focus.
+    fn background_ends_at(&self) -> Option<Instant> {
         let is_used_again = self.focused && self.decision == Decision::Cpu(CpuReason::InBackground);
         is_used_again.then(|| self.focus_changed_at + FOCUS_PERIOD)
     }
@@ -276,10 +282,13 @@ impl DrawPolicy {
     /// What other programs do meanwhile matters only once the window is used
     /// again.
     fn observe_in_background(&mut self, reading: GpuReading, now: Instant) {
-        if self.reading_due().is_none_or(|due| now < due) {
+        let Some(end) = self.background_ends_at().filter(|end| now >= *end) else {
             return;
-        }
+        };
         match reading.obstacle_to_return() {
+            // An idle GPU runs slowly, so that the animation of a change of
+            // workspace is enough to keep it busy for a moment.
+            Some(CpuReason::GpuBusy) if now.saturating_duration_since(end) < BUSY_PERIOD => {}
             Some(reason) => self.stay_off_gpu(reason, now),
             None => self.return_to_gpu(),
         }
@@ -904,20 +913,25 @@ mod tests {
                     Read(5.0, reading(20_000, BUSY_LEAVE_PERCENT + 1)),
                     Read(20.0, free()),
                 ],
-                &[(40.5, BUSY), (55.5, GPU)],
+                &[(42.0, BUSY), (55.5, GPU)],
+            ),
+            (
+                "busy for a moment, from the change of workspace",
+                &[FOCUS, Wait(0.3), Read(1.5, answering()), Read(5.0, free())],
+                &[(41.8, GPU)],
             ),
             (
                 "the focus alone does not end that",
                 &[
                     FOCUS,
                     Wait(0.5),
-                    Read(0.5, answering()),
+                    Read(2.0, answering()),
                     BLUR,
                     Read(5.0, free()),
                     FOCUS,
                     Read(20.0, free()),
                 ],
-                &[(40.5, BUSY), (51.0, GPU)],
+                &[(42.0, BUSY), (52.5, GPU)],
             ),
         ]);
     }
@@ -958,8 +972,8 @@ mod tests {
             ),
             (
                 "the GPU was taken meanwhile",
-                &[Read(0.5, answering()), Read(20.0, free())],
-                &[(41.5, BUSY), (52.0, GPU)],
+                &[Read(2.0, answering()), Read(20.0, free())],
+                &[(43.0, BUSY), (53.5, GPU)],
             ),
             (
                 "a return that fails is still a reason to wait longer",
@@ -996,8 +1010,8 @@ mod tests {
         assert_eq!(policy.reading_due(), Some(after(31_300)));
 
         policy.observe(answering(), after(31_300));
-        assert_eq!(policy.decision(), BUSY);
-        assert_eq!(policy.reading_due(), None, "the usual rules apply");
+        assert_eq!(policy.decision(), BACKGROUND);
+        assert_eq!(policy.reading_due(), None, "the usual interval will do");
     }
 
     /// Leaving again within a minute of returning, over and over: the answer
