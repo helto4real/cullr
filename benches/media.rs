@@ -120,6 +120,18 @@ const HEVC: &[&str] = &[
     "-x265-params",
     "log-level=error",
 ];
+const VP9: &[&str] = &[
+    "-c:v",
+    "libvpx-vp9",
+    "-deadline",
+    "realtime",
+    "-cpu-used",
+    "8",
+    "-row-mt",
+    "1",
+    "-b:v",
+    "12M",
+];
 
 /// How `ffmpeg` makes one kind of file.
 struct Recipe {
@@ -128,6 +140,12 @@ struct Recipe {
     size: &'static str,
     pixel_format: &'static str,
     encoder: &'static [&'static str],
+}
+
+impl Recipe {
+    fn is_clip(&self) -> bool {
+        matches!(self.extension, "mp4" | "webm")
+    }
 }
 
 const JPEG_12MP: Recipe = Recipe {
@@ -172,7 +190,7 @@ const IMAGES: [Recipe; 5] = [
     },
 ];
 const THUMBNAILS: [Recipe; 2] = [JPEG_12MP, PNG_2048];
-const CLIPS: [Recipe; 3] = [
+const CLIPS: [Recipe; 4] = [
     Recipe {
         name: "h264-1080p60",
         extension: "mp4",
@@ -193,6 +211,13 @@ const CLIPS: [Recipe; 3] = [
         size: "3840x2160",
         pixel_format: "yuv420p10le",
         encoder: HEVC,
+    },
+    Recipe {
+        name: "vp9-1080p60",
+        extension: "webm",
+        size: "1920x1080",
+        pixel_format: "yuv420p",
+        encoder: VP9,
     },
 ];
 
@@ -390,12 +415,23 @@ impl Bench {
         pools.dedup();
         for (recipe, workers) in THUMBNAILS
             .iter()
+            .chain(&CLIPS)
             .flat_map(|recipe| pools.iter().map(move |workers| (recipe, *workers)))
         {
             let name = format!("thumbs/{}@{THUMB_CAP}/{workers}-threads", recipe.name);
             self.case(&name, |bench| {
-                let files = bench.file_set(recipe)?;
-                let jobs = files.len() * THUMB_PASSES;
+                let decode = if recipe.is_clip() {
+                    decode_first_frame_rgba
+                } else {
+                    decode_rgba_capped
+                };
+                // One clip will do: every decode opens it anew.
+                let files = if recipe.is_clip() {
+                    vec![bench.file(recipe)?]
+                } else {
+                    bench.file_set(recipe)?
+                };
+                let jobs = THUMB_FILES * THUMB_PASSES;
                 let samples = time_ms(|| {
                     let next = AtomicUsize::new(0);
                     let work = || -> Result<()> {
@@ -405,7 +441,7 @@ impl Bench {
                                 return Ok(());
                             }
                             let path = &files[job % files.len()];
-                            black_box(color_image(decode_rgba_capped(path, THUMB_CAP)?));
+                            black_box(color_image(decode(path, THUMB_CAP)?));
                         }
                     };
                     thread::scope(|scope| {
@@ -610,10 +646,9 @@ impl Bench {
     }
 
     fn file(&self, recipe: &Recipe) -> Result<PathBuf> {
-        let is_clip = recipe.extension == "mp4";
         let name = format!("{}.{}", recipe.name, recipe.extension);
         self.cached(&name, |temporary| {
-            if is_clip {
+            if recipe.is_clip() {
                 ffmpeg(recipe, 60, &["-t", &CLIP_SECONDS.to_string()], temporary)
             } else {
                 ffmpeg(recipe, 1, &["-frames:v", "1", "-update", "1"], temporary)
