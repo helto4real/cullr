@@ -11,6 +11,7 @@ mod gpu_monitor;
 pub mod gui;
 pub mod metadata;
 pub mod refresh;
+mod rotate;
 pub mod scanner;
 pub mod software_gl;
 pub mod sorter;

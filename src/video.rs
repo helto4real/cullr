@@ -30,6 +30,8 @@ use ffmpeg_next as ffmpeg;
 use image::RgbaImage;
 use rodio::buffer::SamplesBuffer;
 
+use crate::rotate::{rotate_clockwise, rotate_counter_clockwise};
+
 static NEXT_PLAYBACK_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_RGBA_FRAME_BYTES: usize = 512 * 1024 * 1024;
 /// Frame threading holds about one decoded frame per thread (25 MB for 4K
@@ -1051,9 +1053,9 @@ fn video_rotation_from_counter_clockwise_degrees(degrees: f64) -> VideoRotation 
 fn apply_video_rotation(image: RgbaImage, rotation: VideoRotation) -> RgbaImage {
     match rotation {
         VideoRotation::None => image,
-        VideoRotation::Clockwise90 => image::imageops::rotate90(&image),
+        VideoRotation::Clockwise90 => rotate_clockwise(&image),
         VideoRotation::HalfTurn => image::imageops::rotate180(&image),
-        VideoRotation::CounterClockwise90 => image::imageops::rotate270(&image),
+        VideoRotation::CounterClockwise90 => rotate_counter_clockwise(&image),
     }
 }
 

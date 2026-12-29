@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use fast_image_resize::{FilterType, MulDiv, ResizeAlg, ResizeOptions, Resizer};
 use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, buffer::ConvertBuffer};
 
-use crate::metadata::{apply_orientation, read_exif_metadata};
+use crate::{metadata::read_exif_metadata, rotate::orient};
 
 const MIB: usize = 1024 * 1024;
 /// Lower bound for the decode memory limit, so small machines can still open
@@ -246,12 +246,9 @@ fn decode_rgba_capped_with_limit(
     }
     // The cap is square, so orienting after the resize gives the same image
     // while rotating far fewer pixels.
-    let image = apply_orientation(image, orientation);
-    if cancelled() {
-        return Ok(None);
-    }
+    let image = orient(into_rgba8(image), orientation);
     let decoded = DecodedImage {
-        image: into_rgba8(image),
+        image,
         source_size: oriented_size(size, orientation),
     };
     Ok((!cancelled()).then_some(decoded))
@@ -479,14 +476,18 @@ mod tests {
 
     #[test]
     fn orienting_after_a_square_capped_resize_gives_the_same_dimensions() {
-        let image = DynamicImage::ImageRgb8(image::RgbImage::new(301, 97));
+        let image = image::RgbaImage::new(301, 97);
+        let resize = |image: image::RgbaImage| {
+            DynamicImage::ImageRgba8(image)
+                .resize(64, 64, Triangle)
+                .into_rgba8()
+        };
         for orientation in 1..=8 {
-            let before =
-                apply_orientation(image.clone(), Some(orientation)).resize(64, 64, Triangle);
-            let after = apply_orientation(image.resize(64, 64, Triangle), Some(orientation));
+            let before = resize(orient(image.clone(), Some(orientation)));
+            let after = orient(resize(image.clone()), Some(orientation));
             assert_eq!(
-                (before.width(), before.height()),
-                (after.width(), after.height()),
+                before.dimensions(),
+                after.dimensions(),
                 "orientation {orientation}"
             );
         }

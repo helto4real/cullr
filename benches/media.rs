@@ -329,15 +329,20 @@ struct Bench {
 impl Bench {
     fn images(&mut self) {
         for recipe in &IMAGES {
-            for cap in IMAGE_CAPS {
-                let name = format!("image/{}@{cap}", recipe.name);
-                self.case(&name, |bench| {
-                    let path = bench.file(recipe)?;
-                    let samples = time_ms(|| Ok(color_image(decode_rgba_capped(&path, cap)?)))?;
-                    bench.record(&name, Unit::Milliseconds, samples);
-                    Ok(())
-                });
-            }
+            self.image(recipe.name, |bench| bench.file(recipe));
+        }
+        self.image("jpeg-12mp-portrait", Self::portrait_photo);
+    }
+
+    fn image(&mut self, name: &str, file: impl Fn(&Self) -> Result<PathBuf>) {
+        for cap in IMAGE_CAPS {
+            let name = format!("image/{name}@{cap}");
+            self.case(&name, |bench| {
+                let path = file(bench)?;
+                let samples = time_ms(|| Ok(color_image(decode_rgba_capped(&path, cap)?)))?;
+                bench.record(&name, Unit::Milliseconds, samples);
+                Ok(())
+            });
         }
     }
 
@@ -552,6 +557,20 @@ impl Bench {
                 }
             }
             Ok(())
+        })
+    }
+
+    /// A photo taken with the camera held upright: stored lying down, with EXIF
+    /// data that says how to turn it.
+    fn portrait_photo(&self) -> Result<PathBuf> {
+        // Big-endian, with orientation 6 as the only field.
+        const EXIF: &[u8] = b"\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\
+            \x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let landscape = self.file(&JPEG_12MP)?;
+        self.cached("jpeg-12mp-portrait.jpg", |output| {
+            let mut jpeg = fs::read(landscape)?;
+            jpeg.splice(2..2, EXIF.iter().copied());
+            Ok(fs::write(output, jpeg)?)
         })
     }
 

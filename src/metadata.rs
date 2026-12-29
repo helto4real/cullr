@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use exif::{In, Reader, Tag, Value};
-use image::{ImageReader, metadata::Orientation};
+use image::ImageReader;
 use time::{PrimitiveDateTime, macros::format_description};
 
 use crate::state::MediaEntry;
@@ -84,19 +84,6 @@ fn read_image_dimensions(path: &Path) -> Result<(u32, u32)> {
         .with_context(|| format!("failed to detect image format for {}", path.display()))?
         .into_dimensions()
         .with_context(|| format!("failed to read image dimensions for {}", path.display()))
-}
-
-pub fn apply_orientation(
-    mut image: image::DynamicImage,
-    orientation: Option<u16>,
-) -> image::DynamicImage {
-    if let Some(orientation) = orientation
-        .and_then(|value| u8::try_from(value).ok())
-        .and_then(Orientation::from_exif)
-    {
-        image.apply_orientation(orientation);
-    }
-    image
 }
 
 #[derive(Debug, Clone, Copy)]
