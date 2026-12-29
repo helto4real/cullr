@@ -1,8 +1,8 @@
 //! Image decoding for the GPU frontend.
 //!
-//! JPEGs use libjpeg-turbo's scaled decode (1/8..1/1) to skip most of the IDCT
-//! work for large photos; everything else falls back to the `image` crate. The
-//! result is oriented RGBA, ready to upload as a GPU texture.
+//! JPEGs use libjpeg-turbo's scaled decode (1/8, 1/4 or 1/2) to skip most of the
+//! IDCT work for large photos; everything else falls back to the `image` crate.
+//! The result is oriented RGBA, ready to upload as a GPU texture.
 
 use std::{path::Path, sync::OnceLock};
 
@@ -110,12 +110,10 @@ fn estimate_image_decode(path: &Path, cap: u32, limit: usize) -> Result<(usize, 
     let (target_width, target_height) = if cap == u32::MAX {
         (width, height)
     } else {
-        let (width, height) = contained_dimensions(width as usize, height as usize, cap, cap);
-        (width, height)
+        capped_dimensions((width, height), cap)
     };
     let output_bytes = if matches!(format, Some(ImageFormat::Jpeg)) {
-        let factor =
-            pick_scaling_factor(width as usize, height as usize, target_width, target_height);
+        let factor = pick_scaling_factor((width, height), cap);
         factor
             .scale(width as usize)
             .checked_mul(factor.scale(height as usize))
@@ -163,7 +161,14 @@ pub(crate) struct DecodedImage {
 /// Size of the texture a `source_size` image gives when decoded at `cap`. A
 /// scaled-down JPEG may differ by a pixel, because it is rounded twice.
 pub(crate) fn capped_dimensions((width, height): (u32, u32), cap: u32) -> (u32, u32) {
-    contained_dimensions(width as usize, height as usize, cap, cap)
+    let width = f64::from(width.max(1));
+    let height = f64::from(height.max(1));
+    let cap = f64::from(cap.max(1));
+    let scale = (cap / width).min(cap / height).min(1.0);
+    (
+        (width * scale).round().max(1.0) as u32,
+        (height * scale).round().max(1.0) as u32,
+    )
 }
 
 /// Decode an image to oriented RGBA for display, capped so neither axis exceeds
@@ -315,8 +320,7 @@ fn decode_jpeg_scaled(
         .map_err(|error| anyhow!("turbojpeg header read failed: {error}"))?;
 
     let size = (header.width as u32, header.height as u32);
-    let (target_width, target_height) = capped_dimensions(size, cap);
-    let factor = pick_scaling_factor(header.width, header.height, target_width, target_height);
+    let factor = pick_scaling_factor(size, cap);
     decompressor
         .set_scaling_factor(factor)
         .map_err(|error| anyhow!("turbojpeg rejected scaling factor: {error}"))?;
@@ -354,51 +358,27 @@ fn decode_jpeg_scaled(
     }))
 }
 
-fn contained_dimensions(
-    width: usize,
-    height: usize,
-    max_width: u32,
-    max_height: u32,
-) -> (u32, u32) {
-    let width = width.max(1) as f64;
-    let height = height.max(1) as f64;
-    let scale = (max_width.max(1) as f64 / width)
-        .min(max_height.max(1) as f64 / height)
-        .min(1.0);
-    (
-        (width * scale).round().max(1.0) as u32,
-        (height * scale).round().max(1.0) as u32,
-    )
-}
+/// The scales at which libjpeg-turbo decodes with SIMD, smallest first. It also
+/// offers the eighths in between, but each of those is slower than the next
+/// larger scale here.
+const JPEG_SCALES: [turbojpeg::ScalingFactor; 4] = [
+    turbojpeg::ScalingFactor::ONE_EIGHTH,
+    turbojpeg::ScalingFactor::ONE_QUARTER,
+    turbojpeg::ScalingFactor::ONE_HALF,
+    turbojpeg::ScalingFactor::ONE,
+];
 
-/// Pick the most-downscaled supported factor whose output still covers the
-/// target in both axes (so we never upscale), falling back to full resolution.
-fn pick_scaling_factor(
-    width: usize,
-    height: usize,
-    target_width: u32,
-    target_height: u32,
-) -> turbojpeg::ScalingFactor {
-    let target_width = (target_width.max(1) as usize).min(width.max(1));
-    let target_height = (target_height.max(1) as usize).min(height.max(1));
-
-    let mut best = turbojpeg::ScalingFactor::ONE;
-    let mut best_pixels = width.saturating_mul(height);
-    for factor in turbojpeg::Decompressor::supported_scaling_factors() {
-        if factor.num() > factor.denom() {
-            continue; // skip upscaling factors
-        }
-        let scaled_width = factor.scale(width);
-        let scaled_height = factor.scale(height);
-        if scaled_width >= target_width && scaled_height >= target_height {
-            let pixels = scaled_width.saturating_mul(scaled_height);
-            if pixels < best_pixels {
-                best_pixels = pixels;
-                best = factor;
-            }
-        }
-    }
-    best
+/// Pick the smallest scale whose output still covers the size at `cap` in both
+/// axes (so we never upscale).
+fn pick_scaling_factor((width, height): (u32, u32), cap: u32) -> turbojpeg::ScalingFactor {
+    let (target_width, target_height) = capped_dimensions((width, height), cap);
+    JPEG_SCALES
+        .into_iter()
+        .find(|factor| {
+            factor.scale(width as usize) >= target_width as usize
+                && factor.scale(height as usize) >= target_height as usize
+        })
+        .unwrap_or(turbojpeg::ScalingFactor::ONE)
 }
 
 #[cfg(test)]
@@ -461,12 +441,36 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_scaling_target_preserves_aspect_ratio() {
-        assert_eq!(contained_dimensions(8000, 4000, 3840, 3840), (3840, 1920));
-        let factor = pick_scaling_factor(8000, 4000, 3840, 1920);
-        assert!(factor.scale(8000) < 8000);
-        assert!(factor.scale(8000) >= 3840);
-        assert!(factor.scale(4000) >= 1920);
+    fn jpeg_scale_is_the_smallest_fast_one_that_covers_the_cap() {
+        for (size, cap, expected) in [
+            ((8000, 4000), 8000, 1),
+            ((8000, 4000), 4001, 1),
+            ((8000, 4000), 4000, 2),
+            ((8000, 4000), 2001, 2),
+            ((8000, 4000), 2000, 4),
+            ((4000, 8000), 1000, 8),
+            ((8000, 4000), 10, 8),
+            ((100, 80), u32::MAX, 1),
+            // Rounded up, half of 4001 is 2001.
+            ((4001, 3001), 2001, 2),
+        ] {
+            let factor = pick_scaling_factor(size, cap);
+            assert_eq!((factor.num(), factor.denom()), (1, expected), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn jpeg_scale_never_goes_below_the_target() {
+        for width in (1..700).step_by(13) {
+            for height in (1..700).step_by(17) {
+                for cap in [1, 7, 64, 150, 333, 699] {
+                    let factor = pick_scaling_factor((width, height), cap);
+                    let (target_width, target_height) = capped_dimensions((width, height), cap);
+                    assert!(factor.scale(width as usize) >= target_width as usize);
+                    assert!(factor.scale(height as usize) >= target_height as usize);
+                }
+            }
+        }
     }
 
     #[test]
