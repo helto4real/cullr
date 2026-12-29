@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use crate::decode;
+use crate::{decode, decode_size::DecodeSize};
 
 /// Copies tried before a paste gives up looking for a free name.
 const MAX_COPY_NAMES: u32 = 10_000;
@@ -159,9 +159,9 @@ impl ImageClipboard {
                         request = newer;
                     }
                     let superseded = || worker_latest.load(Ordering::Acquire) != request.generation;
-                    let result = match decode::decode_rgba_capped_cancellable(
+                    let result = match decode::decode_rgba_cancellable(
                         &request.path,
-                        u32::MAX,
+                        DecodeSize::Capped(u32::MAX),
                         &superseded,
                     ) {
                         Ok(Some(_)) | Ok(None) if superseded() => continue,

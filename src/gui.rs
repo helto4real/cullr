@@ -37,10 +37,11 @@ use crate::{
     cli::{Cli, CliViewMode, RenderMode},
     clipboard::{FilePaster, ImageClipboard, ImageCopyResult, PasteResult, system_image_writer},
     decode::{
-        DecodedImage, capped_dimensions, decode_memory_limit, decode_rgba_capped_cancellable,
+        DecodedImage, decode_memory_limit, decode_rgba_cancellable,
         estimated_color_image_decode_bytes,
     },
     decode_queue::DecodeQueue,
+    decode_size::{DecodeSize, capped_dimensions},
     delete,
     draw_controller::DrawController,
     draw_policy::{CpuReason, Decision, Event as DrawEvent},
@@ -479,10 +480,11 @@ fn run_decode(
     };
     let decoded = match &key.media_kind {
         MediaKind::Image(_) => {
-            let reservation = match estimated_color_image_decode_bytes(&key.path, job.cap) {
-                Ok(reservation) => reservation,
-                Err(error) => return failed(format!("{error:#}")),
-            };
+            let reservation =
+                match estimated_color_image_decode_bytes(&key.path, DecodeSize::Capped(job.cap)) {
+                    Ok(reservation) => reservation,
+                    Err(error) => return failed(format!("{error:#}")),
+                };
             if cancelled() {
                 return None;
             }
@@ -494,28 +496,31 @@ fn run_decode(
             if cancelled() {
                 return None;
             }
-            decode_rgba_capped_cancellable(&key.path, job.cap, cancelled).map(|decoded| {
-                decoded.map(|DecodedImage { image, source_size }| (image, source_size, permit))
-            })
+            decode_rgba_cancellable(&key.path, DecodeSize::Capped(job.cap), cancelled).map(
+                |decoded| {
+                    decoded.map(|DecodedImage { image, source_size }| (image, source_size, permit))
+                },
+            )
         }
         // FFmpeg may retain a native-resolution source frame while producing
         // the scaled RGBA frame, so the reservation covers the stream's native
         // frames, which are known only once it is open. A stream larger than
         // the whole budget decodes alone rather than failing.
-        MediaKind::Video(_) => {
-            video::decode_first_frame_rgba_reserving(&key.path, job.cap, cancelled, |bytes| {
-                Ok(budget.acquire_cancellable(bytes.clamp(1, budget.capacity), cancelled)?)
-            })
-            .map(|decoded| {
-                decoded.map(
-                    |video::FirstFrame {
-                         image,
-                         source_size,
-                         permit,
-                     }| (image, source_size, permit),
-                )
-            })
-        }
+        MediaKind::Video(_) => video::decode_first_frame_rgba_reserving(
+            &key.path,
+            DecodeSize::Capped(job.cap),
+            cancelled,
+            |bytes| Ok(budget.acquire_cancellable(bytes.clamp(1, budget.capacity), cancelled)?),
+        )
+        .map(|decoded| {
+            decoded.map(
+                |video::FirstFrame {
+                     image,
+                     source_size,
+                     permit,
+                 }| (image, source_size, permit),
+            )
+        }),
     };
     if cancelled() {
         return None;

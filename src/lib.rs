@@ -3,6 +3,7 @@ pub mod cli;
 pub mod clipboard;
 pub mod decode;
 mod decode_queue;
+pub mod decode_size;
 pub mod delete;
 mod draw_controller;
 mod draw_policy;

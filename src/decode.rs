@@ -11,7 +11,11 @@ use anyhow::{Context, Result, anyhow};
 use fast_image_resize::{FilterType, MulDiv, ResizeAlg, ResizeOptions, Resizer};
 use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, buffer::ConvertBuffer};
 
-use crate::{metadata::read_exif_metadata, rotate::orient};
+use crate::{
+    decode_size::{DecodeSize, capped_dimensions},
+    metadata::read_exif_metadata,
+    rotate::orient,
+};
 
 const MIB: usize = 1024 * 1024;
 /// Lower bound for the decode memory limit, so small machines can still open
@@ -80,12 +84,12 @@ fn physical_memory_bytes() -> Option<u64> {
 /// texture input on a worker thread. The GUI reserves this before starting
 /// work, so parallel workers cannot each materialize a maximum-sized image at
 /// the same time.
-pub(crate) fn estimated_color_image_decode_bytes(path: &Path, cap: u32) -> Result<usize> {
-    estimate_image_decode(path, cap, decode_memory_limit())
+pub(crate) fn estimated_color_image_decode_bytes(path: &Path, size: DecodeSize) -> Result<usize> {
+    estimate_image_decode(path, size, decode_memory_limit())
 }
 
 /// [`estimated_color_image_decode_bytes`], failing if it exceeds `limit`.
-fn estimate_image_decode(path: &Path, cap: u32, limit: usize) -> Result<usize> {
+fn estimate_image_decode(path: &Path, size: DecodeSize, limit: usize) -> Result<usize> {
     let encoded_bytes = std::fs::metadata(path)
         .ok()
         .and_then(|metadata| usize::try_from(metadata.len()).ok())
@@ -101,12 +105,19 @@ fn estimate_image_decode(path: &Path, cap: u32, limit: usize) -> Result<usize> {
     let Some(decoder) = reader.and_then(|reader| reader.into_decoder().ok()) else {
         return Ok(limit);
     };
-    let (size, color) = (decoder.dimensions(), decoder.color_type());
+    let (stored, color) = (decoder.dimensions(), decoder.color_type());
 
+    // Whether EXIF turns the picture on its side is not known here, and may
+    // decide how large it is shown, so assume the larger one.
+    let largest = |edge: fn(DecodeSize, (u32, u32)) -> u32| {
+        edge(size, stored).max(edge(size, (stored.1, stored.0)))
+    };
+    let best = largest(DecodeSize::best_edge);
     let peak = if is_jpeg {
-        jpeg_peak_bytes(encoded_bytes, size, cap)
+        let least = largest(DecodeSize::least_edge);
+        jpeg_peak_bytes(encoded_bytes, stored, least, best)
     } else {
-        image_crate_peak_bytes(encoded_bytes, size, color, cap)
+        image_crate_peak_bytes(encoded_bytes, stored, color, best)
     };
     Ok(peak
         .filter(|bytes| *bytes <= limit)
@@ -116,14 +127,19 @@ fn estimate_image_decode(path: &Path, cap: u32, limit: usize) -> Result<usize> {
 /// Peak bytes of a JPEG decode by libjpeg-turbo. `None` if they overflow. Not
 /// counted are its coefficients for a progressive file, nor the full-size decode
 /// by the `image` crate that a file it rejects falls back to.
-fn jpeg_peak_bytes(encoded_bytes: usize, (width, height): (u32, u32), cap: u32) -> Option<usize> {
-    let factor = pick_scaling_factor((width, height), cap);
+fn jpeg_peak_bytes(
+    encoded_bytes: usize,
+    (width, height): (u32, u32),
+    least: u32,
+    best: u32,
+) -> Option<usize> {
+    let factor = pick_scaling_factor((width, height), least);
     let decoded = (
         factor.scale(width as usize) as u32,
         factor.scale(height as usize) as u32,
     );
     let decoding = encoded_bytes.checked_add(image_bytes(decoded, 4)?)?;
-    Some(decoding.max(display_peak_bytes(decoded, ColorType::Rgba8, cap)?))
+    Some(decoding.max(display_peak_bytes(decoded, ColorType::Rgba8, best)?))
 }
 
 /// Peak bytes of a decode by the `image` crate. `None` if they overflow.
@@ -176,53 +192,45 @@ fn image_bytes((width, height): (u32, u32), bytes_per_pixel: usize) -> Option<us
 #[derive(Debug)]
 pub(crate) struct DecodedImage {
     pub(crate) image: image::RgbaImage,
-    /// Size of the oriented image before it was scaled down to the cap.
+    /// Size of the oriented image before it was scaled down.
     pub(crate) source_size: (u32, u32),
 }
 
-/// Size of the texture a `source_size` image gives when decoded at `cap`. A
-/// scaled-down JPEG may differ by a pixel, because it is rounded twice.
-pub(crate) fn capped_dimensions((width, height): (u32, u32), cap: u32) -> (u32, u32) {
-    let width = f64::from(width.max(1));
-    let height = f64::from(height.max(1));
-    let cap = f64::from(cap.max(1));
-    let scale = (cap / width).min(cap / height).min(1.0);
-    (
-        (width * scale).round().max(1.0) as u32,
-        (height * scale).round().max(1.0) as u32,
-    )
+/// Decode an image to oriented RGBA for display, capped so neither axis exceeds
+/// `cap` pixels (use `u32::MAX` for native resolution).
+pub fn decode_rgba_capped(path: &Path, cap: u32) -> Result<image::RgbaImage> {
+    decode_rgba(path, DecodeSize::Capped(cap))
 }
 
-/// Decode an image to oriented RGBA for display, capped so neither axis exceeds
-/// `cap` pixels (use `u32::MAX` for native resolution). JPEGs decode straight
-/// down via libjpeg-turbo; other formats decode fully and are then downscaled to
-/// the cap. EXIF orientation is read here so callers need no pre-enriched data.
-pub fn decode_rgba_capped(path: &Path, cap: u32) -> Result<image::RgbaImage> {
-    decode_rgba_capped_cancellable(path, cap, &|| false).map(|decoded| {
+/// Decode an image to oriented RGBA for display. JPEGs decode straight down via
+/// libjpeg-turbo; other formats decode fully and are then downscaled. EXIF
+/// orientation is read here so callers need no pre-enriched data.
+pub fn decode_rgba(path: &Path, size: DecodeSize) -> Result<image::RgbaImage> {
+    decode_rgba_cancellable(path, size, &|| false).map(|decoded| {
         decoded
             .expect("decode with cancellation disabled cannot be cancelled")
             .image
     })
 }
 
-pub(crate) fn decode_rgba_capped_cancellable(
+pub(crate) fn decode_rgba_cancellable(
     path: &Path,
-    cap: u32,
+    size: DecodeSize,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<DecodedImage>> {
-    decode_rgba_capped_with_limit(path, cap, decode_memory_limit(), cancelled)
+    decode_rgba_with_limit(path, size, decode_memory_limit(), cancelled)
 }
 
-fn decode_rgba_capped_with_limit(
+fn decode_rgba_with_limit(
     path: &Path,
-    cap: u32,
+    size: DecodeSize,
     limit: usize,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<DecodedImage>> {
     if cancelled() {
         return Ok(None);
     }
-    estimate_image_decode(path, cap, limit)?;
+    estimate_image_decode(path, size, limit)?;
     if cancelled() {
         return Ok(None);
     }
@@ -232,31 +240,40 @@ fn decode_rgba_capped_with_limit(
     if cancelled() {
         return Ok(None);
     }
+    let least_edge = |stored| size.least_edge(oriented_size(stored, orientation));
     let Some(SourceImage {
         image,
-        size,
+        size: stored,
         has_alpha,
-    }) = decode_source(path, cap, limit, cancelled)?
+    }) = decode_source(path, least_edge, limit, cancelled)?
     else {
         return Ok(None);
     };
-    let image = shrink_to_cap(image, has_alpha, cap)?;
+    let source_size = oriented_size(stored, orientation);
+    let filter = if size.is_detailed() {
+        FilterType::Lanczos3
+    } else {
+        // The triangle filter.
+        FilterType::Bilinear
+    };
+    let image = shrink_to_cap(image, has_alpha, size.best_edge(source_size), filter)?;
     if cancelled() {
         return Ok(None);
     }
     // The cap is square, so orienting after the resize gives the same image
     // while rotating far fewer pixels.
     let image = orient(into_rgba8(image), orientation);
-    let decoded = DecodedImage {
-        image,
-        source_size: oriented_size(size, orientation),
-    };
-    Ok((!cancelled()).then_some(decoded))
+    Ok((!cancelled()).then_some(DecodedImage { image, source_size }))
 }
 
 /// Scale an image down so that neither axis exceeds `cap`. Without `has_alpha`,
 /// an alpha channel is taken to be opaque.
-fn shrink_to_cap(image: DynamicImage, has_alpha: bool, cap: u32) -> Result<DynamicImage> {
+fn shrink_to_cap(
+    image: DynamicImage,
+    has_alpha: bool,
+    cap: u32,
+    filter: FilterType,
+) -> Result<DynamicImage> {
     let size = (image.width(), image.height());
     let (width, height) = capped_dimensions(size, cap);
     if (width, height) == size {
@@ -276,10 +293,10 @@ fn shrink_to_cap(image: DynamicImage, has_alpha: bool, cap: u32) -> Result<Dynam
     if let Some(alpha) = &alpha {
         alpha.multiply_alpha_inplace(&mut image)?;
     }
-    // This is the triangle filter: it widens with the scale, so every source
-    // pixel counts.
+    // A convolution widens the filter with the scale, so every source pixel
+    // counts.
     let options = ResizeOptions::new()
-        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+        .resize_alg(ResizeAlg::Convolution(filter))
         .use_alpha(false);
     Resizer::new()
         .resize(&image, &mut resized, &options)
@@ -321,11 +338,12 @@ struct SourceImage {
     has_alpha: bool,
 }
 
-/// Decode to an image no smaller than its size at `cap` while doing as little
-/// work as possible (scaled JPEG decode when applicable).
+/// Decode to an image whose longest edge is no shorter than `least_edge` of its
+/// stored size, or whole, while doing as little work as possible (scaled JPEG
+/// decode when applicable).
 fn decode_source(
     path: &Path,
-    cap: u32,
+    least_edge: impl Fn((u32, u32)) -> u32,
     limit: usize,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<SourceImage>> {
@@ -343,7 +361,7 @@ fn decode_source(
     reader.limits(limits);
 
     if matches!(reader.format(), Some(ImageFormat::Jpeg)) {
-        match decode_jpeg_scaled(path, cap, limit, cancelled) {
+        match decode_jpeg_scaled(path, least_edge, limit, cancelled) {
             Ok(Some(image)) => return Ok(Some(image)),
             Ok(None) => return Ok(None),
             Err(error) => {
@@ -386,7 +404,7 @@ fn oriented_size((width, height): (u32, u32), orientation: Option<u16>) -> (u32,
 
 fn decode_jpeg_scaled(
     path: &Path,
-    cap: u32,
+    least_edge: impl Fn((u32, u32)) -> u32,
     limit: usize,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<SourceImage>> {
@@ -404,7 +422,7 @@ fn decode_jpeg_scaled(
         .map_err(|error| anyhow!("turbojpeg header read failed: {error}"))?;
 
     let size = (header.width as u32, header.height as u32);
-    let factor = pick_scaling_factor(size, cap);
+    let factor = pick_scaling_factor(size, least_edge(size));
     decompressor
         .set_scaling_factor(factor)
         .map_err(|error| anyhow!("turbojpeg rejected scaling factor: {error}"))?;
@@ -548,7 +566,13 @@ mod tests {
                     let color = image.color();
                     let expected = image.resize(cap, cap, Triangle).to_rgba8();
                     let actual = into_rgba8(
-                        shrink_to_cap(image.clone(), image.color().has_alpha(), cap).unwrap(),
+                        shrink_to_cap(
+                            image.clone(),
+                            image.color().has_alpha(),
+                            cap,
+                            FilterType::Bilinear,
+                        )
+                        .unwrap(),
                     );
 
                     assert_eq!(actual.dimensions(), expected.dimensions());
@@ -585,7 +609,15 @@ mod tests {
             Rgb([if (x + y) % 2 == 0 { 4.0 } else { 0.0 }; 3])
         });
 
-        let shrunk = into_rgba8(shrink_to_cap(DynamicImage::ImageRgb32F(image), false, 8).unwrap());
+        let shrunk = into_rgba8(
+            shrink_to_cap(
+                DynamicImage::ImageRgb32F(image),
+                false,
+                8,
+                FilterType::Bilinear,
+            )
+            .unwrap(),
+        );
 
         assert_eq!(shrunk.get_pixel(4, 4), &Rgba([255; 4]));
     }
@@ -601,15 +633,17 @@ mod tests {
             })
         }));
         for image in [DynamicImage::ImageRgba16(image.to_rgba16()), image] {
-            let shrunk = into_rgba8(shrink_to_cap(image, true, 70).unwrap());
+            for filter in [FilterType::Bilinear, FilterType::Lanczos3] {
+                let shrunk = into_rgba8(shrink_to_cap(image.clone(), true, 70, filter).unwrap());
 
-            let mut blended = 0;
-            for Rgba([red, green, blue, alpha]) in shrunk.pixels() {
-                assert_eq!((*green, *blue), (0, 0));
-                assert!(*alpha == 0 || *red >= 250, "red {red} at alpha {alpha}");
-                blended += usize::from((1..255).contains(alpha));
+                let mut blended = 0;
+                for Rgba([red, green, blue, alpha]) in shrunk.pixels() {
+                    assert_eq!((*green, *blue), (0, 0));
+                    assert!(*alpha == 0 || *red >= 250, "red {red} at alpha {alpha}");
+                    blended += usize::from((1..255).contains(alpha));
+                }
+                assert!(blended > 0, "the edge must fall inside a pixel");
             }
-            assert!(blended > 0, "the edge must fall inside a pixel");
         }
     }
 
@@ -684,7 +718,7 @@ mod tests {
 
         // The scaled JPEG buffer exceeds the limit; the decode must not fall
         // back to the image crate, which would allocate the same buffer.
-        let error = decode_source(&path, u32::MAX, 64 * 1024, &|| false).unwrap_err();
+        let error = decode_source(&path, |_| u32::MAX, 64 * 1024, &|| false).unwrap_err();
 
         assert!(error.downcast_ref::<DecodeSafetyLimit>().is_some());
     }
@@ -695,7 +729,7 @@ mod tests {
         let path = dir.path().join("large.png");
         image::RgbImage::new(256, 256).save(&path).unwrap();
 
-        let error = decode_source(&path, u32::MAX, 64 * 1024, &|| false).unwrap_err();
+        let error = decode_source(&path, |_| u32::MAX, 64 * 1024, &|| false).unwrap_err();
 
         assert!(error.chain().any(|cause| matches!(
             cause.downcast_ref::<image::ImageError>(),
@@ -710,7 +744,7 @@ mod tests {
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(MIB as u64 + 1).unwrap();
 
-        let error = estimate_image_decode(&path, 512, MIB).unwrap_err();
+        let error = estimate_image_decode(&path, DecodeSize::Capped(512), MIB).unwrap_err();
 
         assert!(error.downcast_ref::<DecodeSafetyLimit>().is_some());
     }
@@ -762,19 +796,24 @@ mod tests {
             paths.push(path);
         }
 
+        let capped = [70, 400, 730, u32::MAX].map(DecodeSize::Capped);
+        // Shrunk from the whole picture, decoded to half and to a quarter, and
+        // larger lying down than standing up or the other way round.
+        let shown = [(500, 500), (260, 260), (130, 130), (500, 150), (100, 400)]
+            .map(|pane| DecodeSize::Shown { pane, cap: 3840 });
         for path in paths {
-            for cap in [70, 400, 730, u32::MAX] {
+            for size in capped.into_iter().chain(shown) {
                 let peak = peak_allocated_bytes(|| {
-                    let image = decode_rgba_capped(&path, cap).unwrap();
+                    let image = decode_rgba(&path, size).unwrap();
                     let size = [image.width() as usize, image.height() as usize];
                     eframe::egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
                 });
-                let estimate = estimated_color_image_decode_bytes(&path, cap).unwrap();
+                let estimate = estimated_color_image_decode_bytes(&path, size).unwrap();
 
                 // Tables and I/O buffers do not grow with the area.
                 assert!(
                     peak <= estimate + MIB / 8,
-                    "{} at {cap}: {peak} bytes, estimated {estimate}",
+                    "{} at {size:?}: {peak} bytes, estimated {estimate}",
                     path.display()
                 );
             }
@@ -824,9 +863,10 @@ mod tests {
                     (&png, (width, height), 0),
                 ] {
                     for cap in [64, 150, 370, u32::MAX] {
-                        let decoded = decode_rgba_capped_cancellable(path, cap, &|| false)
-                            .unwrap()
-                            .unwrap();
+                        let decoded =
+                            decode_rgba_cancellable(path, DecodeSize::Capped(cap), &|| false)
+                                .unwrap()
+                                .unwrap();
 
                         assert_eq!(decoded.source_size, source_size);
                         let predicted = capped_dimensions(source_size, cap);
@@ -842,6 +882,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_decode_for_a_pane_fits_the_upright_picture_and_is_good_enough() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.jpg");
+        // A pane much wider than it is high, so turning the picture matters.
+        let size = DecodeSize::Shown {
+            pane: (800, 100),
+            cap: 3840,
+        };
+        for (orientation, source_size, expected) in
+            [(1, (600, 400), (225, 150)), (6, (400, 600), (100, 150))]
+        {
+            write_jpeg(&path, 600, 400);
+            set_exif_orientation(&path, orientation);
+
+            let decoded = decode_rgba_cancellable(&path, size, &|| false)
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(decoded.source_size, source_size);
+            assert_eq!(decoded.image.dimensions(), expected);
+        }
+
+        // Half the size is good enough here, so it is not shrunk from the whole.
+        let size = DecodeSize::Shown {
+            pane: (300, 144),
+            cap: 3840,
+        };
+        write_jpeg(&path, 600, 400);
+        let half = decode_rgba(&path, size).unwrap();
+        assert_eq!(half.dimensions(), (300, 200));
     }
 
     /// Insert an EXIF segment that holds only an orientation tag.

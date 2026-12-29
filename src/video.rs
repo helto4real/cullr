@@ -30,7 +30,10 @@ use ffmpeg_next as ffmpeg;
 use image::RgbaImage;
 use rodio::buffer::SamplesBuffer;
 
-use crate::rotate::{rotate_clockwise, rotate_counter_clockwise};
+use crate::{
+    decode_size::DecodeSize,
+    rotate::{rotate_clockwise, rotate_counter_clockwise},
+};
 
 static NEXT_PLAYBACK_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_RGBA_FRAME_BYTES: usize = 512 * 1024 * 1024;
@@ -331,20 +334,15 @@ fn pace_frame(
     }
 }
 
+/// Decode the first video frame, capped so neither axis exceeds `cap` pixels.
 pub fn decode_first_frame_rgba(path: &Path, cap: u32) -> Result<RgbaImage> {
-    decode_first_frame_rgba_cancellable(path, cap, &|| false)
-        .map(|image| image.expect("video decode with cancellation disabled cannot be cancelled"))
+    decode_first_frame(path, DecodeSize::Capped(cap))
 }
 
-pub(crate) fn decode_first_frame_rgba_cancellable(
-    path: &Path,
-    cap: u32,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Option<RgbaImage>> {
-    Ok(
-        decode_first_frame_rgba_reserving(path, cap, cancelled, |_| Ok(Some(())))?
-            .map(|frame| frame.image),
-    )
+pub fn decode_first_frame(path: &Path, size: DecodeSize) -> Result<RgbaImage> {
+    let frame = decode_first_frame_rgba_reserving(path, size, &|| false, |_| Ok(Some(())))?
+        .expect("video decode with cancellation disabled cannot be cancelled");
+    Ok(frame.image)
 }
 
 /// Native-resolution frames a first-frame decode may hold at once: the
@@ -393,7 +391,7 @@ fn native_frame_bytes(format: Pixel, width: u32, height: u32) -> usize {
 /// The first frame of a video, with the permit that covers its memory.
 pub(crate) struct FirstFrame<P> {
     pub(crate) image: RgbaImage,
-    /// Display size at native resolution, before `image` was capped.
+    /// Display size at native resolution, before `image` was scaled down.
     pub(crate) source_size: (u32, u32),
     pub(crate) permit: P,
 }
@@ -404,7 +402,7 @@ pub(crate) struct FirstFrame<P> {
 /// the frame, or `None` if cancelled while waiting.
 pub(crate) fn decode_first_frame_rgba_reserving<P>(
     path: &Path,
-    cap: u32,
+    size: DecodeSize,
     cancelled: &impl Fn() -> bool,
     reserve: impl FnOnce(usize) -> Result<Option<P>>,
 ) -> Result<Option<FirstFrame<P>>> {
@@ -420,21 +418,15 @@ pub(crate) fn decode_first_frame_rgba_reserving<P>(
     if cancelled() {
         return Ok(None);
     }
-    let mut setup = open_video_setup(&mut input, cap, DecodePurpose::FirstFrame)?;
-    let (output_width, output_height) = capped_dimensions_with_aspect(
-        setup.decoder.width(),
-        setup.decoder.height(),
-        cap,
-        setup.decoder.aspect_ratio(),
-    );
+    let mut setup = open_video_setup(&mut input, size, DecodePurpose::FirstFrame)?;
     let bytes = first_frame_decode_bytes(
         native_frame_bytes(
             setup.decoder.format(),
             setup.decoder.width(),
             setup.decoder.height(),
         ),
-        output_width,
-        output_height,
+        setup.scaler.output().width,
+        setup.scaler.output().height,
     );
     let Some(permit) = reserve(bytes)? else {
         return Ok(None);
@@ -486,7 +478,7 @@ pub(crate) fn decode_first_frame_rgba_reserving<P>(
     let image = scale_video_frame(&mut setup, &decoded)?;
     Ok((!cancelled()).then_some(FirstFrame {
         image,
-        source_size: source_size(&setup),
+        source_size: display_size(&setup.decoder, setup.rotation),
         permit,
     }))
 }
@@ -534,15 +526,15 @@ fn drain_keyframe(decoder: &mut codec::decoder::Video, packet: &Packet) -> Optio
     (!frame.is_interlaced()).then_some(frame)
 }
 
-/// Display size of the video at native resolution.
-fn source_size(setup: &VideoSetup) -> (u32, u32) {
+/// Size of the video at native resolution, as displayed.
+fn display_size(decoder: &codec::decoder::Video, rotation: VideoRotation) -> (u32, u32) {
     let (width, height) = capped_dimensions_with_aspect(
-        setup.decoder.width(),
-        setup.decoder.height(),
+        decoder.width(),
+        decoder.height(),
         u32::MAX,
-        setup.decoder.aspect_ratio(),
+        decoder.aspect_ratio(),
     );
-    match setup.rotation {
+    match rotation {
         VideoRotation::None | VideoRotation::HalfTurn => (width, height),
         VideoRotation::Clockwise90 | VideoRotation::CounterClockwise90 => (height, width),
     }
@@ -627,7 +619,7 @@ fn run_video_playback(
         ended: false,
         error: None,
     });
-    let mut setup = open_video_setup(&mut input, cap, DecodePurpose::Playback)?;
+    let mut setup = open_video_setup(&mut input, DecodeSize::Capped(cap), DecodePurpose::Playback)?;
     seek_input(&mut input, start_at).context("failed to seek video")?;
     setup.decoder.flush();
     spawn_audio_playback(path.clone(), controls.clone(), start_at);
@@ -850,7 +842,7 @@ fn open_video_decoder(
 
 fn open_video_setup(
     input: &mut format::context::Input,
-    cap: u32,
+    size: DecodeSize,
     purpose: DecodePurpose,
 ) -> Result<VideoSetup> {
     let stream = input
@@ -870,10 +862,11 @@ fn open_video_setup(
     if decoder.format() == Pixel::None {
         return Err(anyhow!("unknown video pixel format"));
     }
+    // The longest edge is the same before and after the rotation.
     let (width, height) = capped_dimensions_with_aspect(
         decoder.width(),
         decoder.height(),
-        cap,
+        size.best_edge(display_size(&decoder, rotation)),
         decoder.aspect_ratio(),
     );
     checked_rgba_buffer_len(width as usize, height as usize)?;
@@ -884,7 +877,11 @@ fn open_video_setup(
         Pixel::RGBA,
         width,
         height,
-        ScaleFlags::BILINEAR,
+        if size.is_detailed() {
+            ScaleFlags::LANCZOS
+        } else {
+            ScaleFlags::BILINEAR
+        },
     )?;
 
     Ok(VideoSetup {
@@ -1391,7 +1388,12 @@ mod tests {
 
     fn setup_for(path: &Path, purpose: DecodePurpose) -> VideoSetup {
         ffmpeg::init().unwrap();
-        open_video_setup(&mut format::input(path).unwrap(), u32::MAX, purpose).unwrap()
+        open_video_setup(
+            &mut format::input(path).unwrap(),
+            DecodeSize::Capped(u32::MAX),
+            purpose,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1567,20 +1569,29 @@ mod tests {
             "color=s=64x48:d=0.1,setsar=2/1",
             &["-c:v", "mpeg4"],
         );
-        let frame = decode_first_frame_rgba_reserving(&path, 32, &|| false, |_| Ok(Some(())))
-            .unwrap()
-            .unwrap();
-        assert_eq!(frame.image.dimensions(), (32, 12));
-        assert_eq!(frame.source_size, (128, 48));
+        let frame = |size| {
+            decode_first_frame_rgba_reserving(&path, size, &|| false, |_| Ok(Some(())))
+                .unwrap()
+                .unwrap()
+        };
+        // Fitted into the pane by how it is displayed, 32x12, not 32x24.
+        let pane = (32, 100);
+        for (size, expected) in [
+            (DecodeSize::Capped(32), (32, 12)),
+            (DecodeSize::Shown { pane, cap: 3840 }, (48, 18)),
+        ] {
+            let frame = frame(size);
+            assert_eq!(frame.image.dimensions(), expected);
+            assert_eq!(frame.source_size, (128, 48));
+        }
 
-        let mut setup = setup_for(&path, DecodePurpose::FirstFrame);
+        let setup = setup_for(&path, DecodePurpose::FirstFrame);
         for (rotation, expected) in [
             (VideoRotation::Clockwise90, (48, 128)),
             (VideoRotation::HalfTurn, (128, 48)),
             (VideoRotation::CounterClockwise90, (48, 128)),
         ] {
-            setup.rotation = rotation;
-            assert_eq!(source_size(&setup), expected);
+            assert_eq!(display_size(&setup.decoder, rotation), expected);
         }
     }
 
@@ -1829,19 +1840,23 @@ mod tests {
         assert!(status.success(), "FFmpeg failed to generate the test video");
         let mut reserved = None;
 
-        let image = decode_first_frame_rgba_reserving(&path, 16, &|| false, |bytes| {
-            reserved = Some(bytes);
-            Ok(Some(()))
-        })
-        .unwrap()
-        .unwrap()
-        .image;
+        let image =
+            decode_first_frame_rgba_reserving(&path, DecodeSize::Capped(16), &|| false, |bytes| {
+                reserved = Some(bytes);
+                Ok(Some(()))
+            })
+            .unwrap()
+            .unwrap()
+            .image;
 
         // One 64x32 yuv420p frame is 64 * 32 * 1.5 bytes.
         assert_eq!(reserved, Some(first_frame_decode_bytes(3072, 16, 8)));
         assert_eq!((image.width(), image.height()), (16, 8));
         // Cancelled while waiting for memory: no frame, no error.
-        let waited = decode_first_frame_rgba_reserving(&path, 16, &|| false, |_| Ok(None::<()>));
+        let waited =
+            decode_first_frame_rgba_reserving(&path, DecodeSize::Capped(16), &|| false, |_| {
+                Ok(None::<()>)
+            });
         assert!(waited.unwrap().is_none());
     }
 
