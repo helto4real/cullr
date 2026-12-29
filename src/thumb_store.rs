@@ -70,7 +70,8 @@ enum Pixels {
 impl Thumb {
     /// Compress `image`, made from a picture of `source_size` pixels.
     pub fn pack(image: &RgbaImage, source_size: (u32, u32)) -> Result<Self> {
-        let is_opaque = image.as_raw().chunks_exact(4).all(|pixel| pixel[3] == 255);
+        let (rgba, _) = image.as_raw().as_chunks::<4>();
+        let is_opaque = rgba.iter().all(|pixel| pixel[3] == 255);
         let pixels = if is_opaque {
             Pixels::Jpeg(pack_jpeg(image)?.into())
         } else {
