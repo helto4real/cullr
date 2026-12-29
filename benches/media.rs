@@ -67,6 +67,7 @@ use cullr::{
 use eframe::egui::ColorImage;
 use exif::{Field, In, Tag, Value, experimental::Writer};
 use image::RgbaImage;
+use turbojpeg::Transform;
 
 const USAGE: &str = "usage: cargo bench --bench media -- [--save NAME] [--compare NAME] [FILTER]...
 
@@ -107,6 +108,8 @@ const SCAN_FOLDERS: usize = 200;
 const SCAN_FILES_PER_FOLDER: usize = 100;
 
 const JPEG: &[&str] = &["-q:v", "2"];
+/// About as many bytes per pixel as pictures on the web have.
+const WEB_JPEG: &[&str] = &["-q:v", "5"];
 const PNG: &[&str] = &[];
 const WEBP: &[&str] = &["-c:v", "libwebp", "-quality", "85"];
 const H264: &[&str] = &["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"];
@@ -140,6 +143,8 @@ struct Recipe {
     size: &'static str,
     pixel_format: &'static str,
     encoder: &'static [&'static str],
+    /// Rewrite the JPEG as a progressive one, which `ffmpeg` cannot make.
+    progressive: bool,
 }
 
 impl Recipe {
@@ -154,6 +159,13 @@ const JPEG_12MP: Recipe = Recipe {
     size: "4000x3000",
     pixel_format: "yuvj420p",
     encoder: JPEG,
+    progressive: false,
+};
+/// The same picture, for the cost of storing it in many scans.
+const PROGRESSIVE_12MP: Recipe = Recipe {
+    name: "progressive-12mp",
+    progressive: true,
+    ..JPEG_12MP
 };
 const PNG_2048: Recipe = Recipe {
     name: "png-2048x2048",
@@ -161,6 +173,7 @@ const PNG_2048: Recipe = Recipe {
     size: "2048x2048",
     pixel_format: "rgb24",
     encoder: PNG,
+    progressive: false,
 };
 /// What cameras embed in the EXIF data of a photo.
 const EMBEDDED_THUMB: Recipe = Recipe {
@@ -168,8 +181,32 @@ const EMBEDDED_THUMB: Recipe = Recipe {
     size: "160x120",
     ..JPEG_12MP
 };
-const IMAGES: [Recipe; 5] = [
+const WEB_JPEG_1200: Recipe = Recipe {
+    name: "jpeg-1200x800",
+    size: "1200x800",
+    encoder: WEB_JPEG,
+    ..JPEG_12MP
+};
+const WEB_JPEG_2048: Recipe = Recipe {
+    name: "jpeg-2048x1365",
+    size: "2048x1365",
+    ..WEB_JPEG_1200
+};
+const IMAGES: [Recipe; 10] = [
     JPEG_12MP,
+    PROGRESSIVE_12MP,
+    WEB_JPEG_1200,
+    Recipe {
+        name: "progressive-1200x800",
+        progressive: true,
+        ..WEB_JPEG_1200
+    },
+    WEB_JPEG_2048,
+    Recipe {
+        name: "progressive-2048x1365",
+        progressive: true,
+        ..WEB_JPEG_2048
+    },
     Recipe {
         name: "jpeg-24mp",
         size: "6000x4000",
@@ -187,9 +224,10 @@ const IMAGES: [Recipe; 5] = [
         size: "2048x2048",
         pixel_format: "yuv420p",
         encoder: WEBP,
+        progressive: false,
     },
 ];
-const THUMBNAILS: [Recipe; 2] = [JPEG_12MP, PNG_2048];
+const THUMBNAILS: [Recipe; 3] = [JPEG_12MP, PROGRESSIVE_12MP, PNG_2048];
 const CLIPS: [Recipe; 4] = [
     Recipe {
         name: "h264-1080p60",
@@ -197,6 +235,7 @@ const CLIPS: [Recipe; 4] = [
         size: "1920x1080",
         pixel_format: "yuv420p",
         encoder: H264,
+        progressive: false,
     },
     Recipe {
         name: "h264-4k60",
@@ -204,6 +243,7 @@ const CLIPS: [Recipe; 4] = [
         size: "3840x2160",
         pixel_format: "yuv420p",
         encoder: H264,
+        progressive: false,
     },
     Recipe {
         name: "hevc10-4k60",
@@ -211,6 +251,7 @@ const CLIPS: [Recipe; 4] = [
         size: "3840x2160",
         pixel_format: "yuv420p10le",
         encoder: HEVC,
+        progressive: false,
     },
     Recipe {
         name: "vp9-1080p60",
@@ -218,6 +259,7 @@ const CLIPS: [Recipe; 4] = [
         size: "1920x1080",
         pixel_format: "yuv420p",
         encoder: VP9,
+        progressive: false,
     },
 ];
 
@@ -596,7 +638,7 @@ impl Bench {
 
     fn print_header(&self) {
         print!(
-            "{:<36} {:>9} {:>9}  {:<26}",
+            "{:<40} {:>9} {:>9}  {:<26}",
             "case", "median", "best", "unit"
         );
         if self.old.is_some() {
@@ -624,7 +666,7 @@ impl Bench {
             },
         };
         print!(
-            "{name:<36} {:>9.2} {:>9.2}  {:<26}",
+            "{name:<40} {:>9.2} {:>9.2}  {:<26}",
             new.median,
             new.best,
             unit.label()
@@ -651,7 +693,11 @@ impl Bench {
             if recipe.is_clip() {
                 ffmpeg(recipe, 60, &["-t", &CLIP_SECONDS.to_string()], temporary)
             } else {
-                ffmpeg(recipe, 1, &["-frames:v", "1", "-update", "1"], temporary)
+                ffmpeg(recipe, 1, &["-frames:v", "1", "-update", "1"], temporary)?;
+                if recipe.progressive {
+                    make_progressive(temporary)?;
+                }
+                Ok(())
             }
         })
     }
@@ -660,7 +706,13 @@ impl Bench {
         let folder = self.cached(&format!("{}-set", recipe.name), |temporary| {
             fs::create_dir(temporary)?;
             let output = temporary.join(format!("%03d.{}", recipe.extension));
-            ffmpeg(recipe, 1, &["-frames:v", &THUMB_FILES.to_string()], &output)
+            ffmpeg(recipe, 1, &["-frames:v", &THUMB_FILES.to_string()], &output)?;
+            if recipe.progressive {
+                for file in fs::read_dir(temporary)? {
+                    make_progressive(&file?.path())?;
+                }
+            }
+            Ok(())
         })?;
         let files = (1..=THUMB_FILES)
             .map(|index| folder.join(format!("{index:03}.{}", recipe.extension)))
@@ -774,6 +826,15 @@ fn ffmpeg(recipe: &Recipe, rate: u32, length: &[&str], output: &Path) -> Result<
         return Err(MissingMedia(reason.to_owned()).into());
     }
     Ok(())
+}
+
+/// Store the coefficients of a JPEG in the scans that libjpeg uses by default.
+/// The picture stays exactly the same.
+fn make_progressive(path: &Path) -> Result<()> {
+    let mut transform = Transform::default();
+    transform.progressive = true;
+    let jpeg = turbojpeg::transform(&transform, &fs::read(path)?)?;
+    Ok(fs::write(path, &jpeg)?)
 }
 
 /// What the app's decode workers do with every decoded image.
