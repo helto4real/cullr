@@ -83,6 +83,26 @@ The core safety and privacy invariants are:
   aspect ratio and display-matrix rotation, resamples audio for Rodio, and
   exposes bounded playback events to the GUI.
 
+`src/rotate.rs`
+: Turns decoded pictures upright, a square of pixels at a time.
+
+`src/draw_policy.rs`
+: Decides whether the GPU or the CPU should draw the window, from readings of
+  the graphics card and events such as a frame that could not be shown. Pure
+  logic: time is passed in.
+
+`src/draw_controller.rs`
+: Feeds the policy from a background thread and wakes the UI when the decision
+  changes.
+
+`src/gpu_monitor.rs`
+: Finds the card that draws the window, and reads its free VRAM and load through
+  NVML or sysfs. It needs no OpenGL context, so it works while the CPU draws.
+
+`src/vram.rs` and `src/software_gl.rs`
+: Limit the texture caches and uploads to the free VRAM, and run the whole
+  process on Mesa's software renderer for `--render cpu`.
+
 `src/delete.rs`
 : Performs the final scope, type, size, and modification-time checks immediately
   before removal.
@@ -114,6 +134,11 @@ While the wanted preview variant is decoded, the best other texture of the same
 file is drawn in its place. Every cached texture carries the picture's full
 display size, from which the size of the final texture follows, so the picture
 does not move or resize when it is replaced and panning carries on.
+
+The vendored `eframe` can hand the open window over between the GPU and the CPU
+(see `vendor/README.md`). Every texture moves along, so the caches are first cut
+down to what is on screen; the rest is decoded again. The GPU's OpenGL context is
+closed, since NVIDIA's driver returns the VRAM only then.
 
 Video playback uses a small bounded event channel. If rendering falls behind,
 superseded frames are dropped while terminal metadata, error, and ended events

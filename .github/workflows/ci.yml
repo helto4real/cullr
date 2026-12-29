@@ -62,6 +62,9 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      - name: Run the tests of the patched eframe
+        run: cargo test --locked -p eframe
+
       - name: Build release binary
         run: cargo build --release --locked
 

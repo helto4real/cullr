@@ -4,8 +4,10 @@
 //! `--no-gpu`, OpenGL is served by Mesa's software renderer, so cullr itself
 //! allocates no VRAM and textures live in ordinary RAM.
 //!
-//! OpenGL picks its driver once per process. When cullr finds at launch that
-//! the GPU is full, it therefore replaces itself with `cullr --no-gpu`.
+//! This is for the whole process: OpenGL picks its driver once. On Wayland,
+//! eframe can also move the open window to the software renderer and back (see
+//! [`crate::draw_controller`]). Elsewhere, cullr replaces itself with
+//! `cullr --no-gpu` when it finds at launch that the GPU is full.
 
 use anyhow::{Result, bail};
 use eframe::glow::{self, HasContext};

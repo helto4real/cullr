@@ -70,7 +70,7 @@ Usage: cullr [OPTIONS] [PATH]...
 | `--dry-run-delete` | Exercise the delete flow without deleting files. |
 | `--hidden` | Include hidden files and directories. |
 | `--auto-next` | Automatically advance to the next video when playback ends. |
-| `--render <RENDER>` | What draws the window: `auto`, `gpu`, or `cpu`. Defaults to `auto`, which uses the GPU unless it is full or unusable. `gpu` never leaves the GPU, and `cpu` uses no VRAM (Linux only); see [Running Without the GPU](#running-without-the-gpu). |
+| `--render <RENDER>` | What draws the window: `auto`, `gpu`, or `cpu`. Defaults to `auto`, which uses the GPU unless it is full, busy or unusable. `gpu` never leaves the GPU, and `cpu` uses no VRAM (Linux only); see [Running Without the GPU](#running-without-the-gpu). |
 | `--no-gpu` | Short for `--render cpu`. Cannot be combined with `--render gpu`. |
 
 If no path or directory is supplied, `cullr` opens the current working
@@ -89,28 +89,42 @@ done.
 ### Running Without the GPU
 
 Images and video are always decoded on the CPU; the GPU only draws the window
-and holds its textures. With `--no-gpu`, Mesa's software renderer (llvmpipe)
-does that too, which helps when something else, such as image generation,
-needs all the VRAM:
+and holds its textures. When another program, such as a local LLM or image
+generation, needs the graphics card, Mesa's software renderer (llvmpipe) can do
+that too. `cullr` then uses next to no VRAM.
+
+By default (`--render auto`), `cullr` watches the graphics card it draws with and
+moves the open window between the two by itself, also while it is in the
+background:
+
+- It moves to the CPU when less than 384 MiB of VRAM is free, when the GPU has
+  been at least 90 % busy for about 1.5 seconds, or when the GPU cannot show the
+  window. It also starts there if that is how it finds the GPU.
+- It returns once the window has focus and the GPU has had 1.5 GiB of VRAM free
+  (or half of it, on a smaller card) and been at most 50 % busy for 10 seconds.
+  If it is driven out again within a minute, it waits longer each time, up to 2
+  minutes.
+
+The status bar shows `CPU` and the reason while the CPU draws the window. To
+choose for yourself, use `--render cpu` (or `--no-gpu`) or `--render gpu`:
 
 ```sh
-cullr --no-gpu /path/to/media
+cullr --render cpu /path/to/media
 ```
 
-Without the flag, `cullr` makes this choice itself at launch: it restarts with
-`--no-gpu` before showing a window if less than 384 MiB of VRAM is free, or if
-the GPU cannot be used at all. The choice holds until `cullr` is closed; the
-status bar shows `CPU` while the window is drawn without the GPU.
-
-- The launch check needs a driver that reports the whole system's VRAM use, as
-  NVIDIA's does. Mesa's AMD driver counts only `cullr`'s own, so use the flag
-  there. GPUs with less than 2 GiB of VRAM, usually integrated ones, are not
-  checked.
-- Linux only so far, and Mesa's OpenGL drivers must be installed, also on
-  systems that use the NVIDIA driver. `cullr` exits with an error if OpenGL
-  would still run on the GPU.
-- Textures use ordinary RAM instead of VRAM, and drawing uses more CPU,
-  most noticeably for video in a large window.
+- All this is Linux only so far, and Mesa's OpenGL drivers must be installed,
+  also on systems that use the NVIDIA driver.
+- An open window can only move on Wayland. On X11, `cullr` restarts itself with
+  `--no-gpu` at launch if the GPU is full or cannot be used, and then stays on
+  the CPU until it is closed.
+- NVIDIA cards are read through the driver's NVML library, and AMD cards through
+  sysfs. With other cards, and with less than 2 GiB of VRAM as on most integrated
+  GPUs, low VRAM is not noticed until something fails. After that, `cullr` tries
+  the GPU again after a minute.
+- Moving takes about a tenth of a second, or half a second when the GPU is fully
+  loaded. The window stands still meanwhile.
+- Textures use ordinary RAM instead of VRAM, and drawing uses more CPU, most
+  noticeably for 4K video in fullscreen.
 - The desktop's compositor still keeps its own copy of the window in VRAM.
 
 ## Scanning and Sorting
@@ -353,6 +367,7 @@ Run the complete local quality gate:
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets
+cargo test --locked -p eframe
 cargo build --release --locked
 ```
 

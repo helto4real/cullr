@@ -45,8 +45,8 @@ pub struct Cli {
     #[arg(long)]
     pub auto_next: bool,
 
-    /// What draws the window. `auto` uses the GPU unless it is full or unusable;
-    /// `cpu` uses no VRAM (Linux, needs Mesa).
+    /// What draws the window. `auto` uses the GPU unless it is full, busy or
+    /// unusable; `cpu` uses no VRAM (Linux, needs Mesa).
     #[arg(long, value_enum, default_value_t = RenderMode::Auto)]
     pub render: RenderMode,
 
