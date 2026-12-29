@@ -6,6 +6,8 @@ mod decode_queue;
 pub mod delete;
 #[expect(dead_code, reason = "nothing feeds the policy yet")]
 mod draw_policy;
+#[expect(dead_code, reason = "nothing asks for readings yet")]
+mod gpu_monitor;
 pub mod gui;
 pub mod metadata;
 pub mod refresh;

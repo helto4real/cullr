@@ -1146,6 +1146,7 @@ dependencies = [
  "indexmap",
  "kamadak-exif",
  "libc",
+ "libloading",
  "lru",
  "notify",
  "rodio",
