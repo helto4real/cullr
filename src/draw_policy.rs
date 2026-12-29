@@ -5,7 +5,7 @@
 //! back and keeps frames short, and returns once the GPU has been free a while.
 //!
 //! This is only the decision: readings and events go in with their time, the
-//! wanted device comes out.
+//! wanted device comes out. See [`crate::draw_controller`] for what drives it.
 
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,10 @@ impl GpuReading {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "gui.rs does not switch a running window yet")
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     /// A frame drawn by the GPU could not be shown.

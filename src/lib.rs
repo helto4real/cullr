@@ -4,9 +4,9 @@ pub mod clipboard;
 pub mod decode;
 mod decode_queue;
 pub mod delete;
-#[expect(dead_code, reason = "nothing feeds the policy yet")]
+#[expect(dead_code, reason = "gui.rs does not switch a running window yet")]
+mod draw_controller;
 mod draw_policy;
-#[expect(dead_code, reason = "nothing asks for readings yet")]
 mod gpu_monitor;
 pub mod gui;
 pub mod metadata;
