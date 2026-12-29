@@ -11927,8 +11927,11 @@ mod tests {
             .unwrap();
         let (mut app, ctx) = folder_app(&folder);
         let (written_tx, written) = flume::unbounded();
+        let (finish, may_finish) = flume::bounded(1);
         app.image_clipboard = Some(ImageClipboard::new(
             Box::new(move |image| {
+                // The copy could otherwise be done before the frame that starts it.
+                may_finish.recv().unwrap();
                 written_tx.send(image.dimensions()).unwrap();
                 Ok(())
             }),
@@ -11940,6 +11943,7 @@ mod tests {
             app.yank.as_ref().map(|yank| yank.content),
             Some(YankContent::ImageCopying { .. })
         ));
+        finish.send(()).unwrap();
         run_frames_until(&mut app, &ctx, "image was not copied", |app| {
             app.yank
                 .as_ref()
