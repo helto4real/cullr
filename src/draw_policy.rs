@@ -87,12 +87,21 @@ impl GpuReading {
             .filter(|_| self.total_vram >= Some(LAUNCH_MIN_TOTAL_BYTES))
     }
 
-    /// Whether the VRAM speaks against returning to the GPU.
-    fn has_room_to_return(self) -> bool {
+    /// What speaks against returning to the GPU, if anything does.
+    fn obstacle_to_return(self) -> Option<CpuReason> {
         let enough = self
             .total_vram
             .map_or(RETURN_FREE_BYTES, |total| RETURN_FREE_BYTES.min(total / 2));
-        self.telling_free_vram().is_none_or(|free| free >= enough)
+        if self.telling_free_vram().is_some_and(|free| free < enough) {
+            Some(CpuReason::VideoMemoryShort)
+        } else if self
+            .busy_percent
+            .is_some_and(|busy| busy > BUSY_LEAVE_PERCENT)
+        {
+            Some(CpuReason::GpuBusy)
+        } else {
+            None
+        }
     }
 }
 
@@ -212,32 +221,24 @@ impl DrawPolicy {
     }
 
     fn observe_on_gpu(&mut self, reading: GpuReading, follows_last: bool, now: Instant) {
-        if reading
-            .telling_free_vram()
-            .is_some_and(|free| free < PRESSURE_ENTER_FREE_BYTES)
-        {
-            self.leave_gpu(CpuReason::VideoMemoryShort, now);
-            return;
-        }
+        let free_vram = reading.telling_free_vram();
         let is_busy = reading
             .busy_percent
             .is_some_and(|busy| busy >= BUSY_ENTER_PERCENT);
-        if !is_busy {
-            self.busy_since = None;
-            return;
-        }
-        let since = self.busy_since.filter(|_| follows_last).unwrap_or(now);
-        self.busy_since = Some(since);
-        if now.saturating_duration_since(since) >= BUSY_PERIOD {
+        self.busy_since = is_busy.then(|| self.busy_since.filter(|_| follows_last).unwrap_or(now));
+
+        if free_vram.is_some_and(|free| free < PRESSURE_ENTER_FREE_BYTES) {
+            self.leave_gpu(CpuReason::VideoMemoryShort, now);
+        } else if self
+            .busy_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= BUSY_PERIOD)
+        {
             self.leave_gpu(CpuReason::GpuBusy, now);
         }
     }
 
     fn observe_on_cpu(&mut self, reading: GpuReading, follows_last: bool, now: Instant) {
-        let is_calm = reading.has_room_to_return()
-            && reading
-                .busy_percent
-                .is_none_or(|busy| busy <= BUSY_LEAVE_PERCENT);
+        let is_calm = reading.obstacle_to_return().is_none();
         let measured = reading.telling_free_vram().is_some() || reading.busy_percent.is_some();
         self.calm = is_calm.then(|| {
             self.calm
@@ -334,6 +335,20 @@ mod tests {
 
     fn answering() -> GpuReading {
         reading(4_000, 100)
+    }
+
+    fn integrated_gpu(free_mib: u64, busy_percent: u8) -> GpuReading {
+        GpuReading {
+            total_vram: Some(LAUNCH_MIN_TOTAL_BYTES - 1),
+            ..reading(free_mib, busy_percent)
+        }
+    }
+
+    fn only_load(busy_percent: u8) -> GpuReading {
+        GpuReading {
+            busy_percent: Some(busy_percent),
+            ..NOTHING
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -777,17 +792,9 @@ mod tests {
 
     #[test]
     fn rules_without_their_input_are_left_out() {
-        let small_card = |free_mib, busy_percent| GpuReading {
-            total_vram: Some(LAUNCH_MIN_TOTAL_BYTES - 1),
-            ..reading(free_mib, busy_percent)
-        };
         let only_memory = |free_mib| GpuReading {
             busy_percent: None,
             ..reading(free_mib, 0)
-        };
-        let only_load = |busy_percent| GpuReading {
-            busy_percent: Some(busy_percent),
-            ..NOTHING
         };
         let no_total = GpuReading {
             total_vram: None,
@@ -800,9 +807,9 @@ mod tests {
                     "an integrated GPU is always nearly full, but can be busy",
                     &[
                         FOCUS,
-                        Read(5.0, small_card(10, 0)),
-                        Read(2.0, small_card(10, 100)),
-                        Read(20.0, small_card(10, 0)),
+                        Read(5.0, integrated_gpu(10, 0)),
+                        Read(2.0, integrated_gpu(10, 100)),
+                        Read(20.0, integrated_gpu(10, 0)),
                     ],
                     &[(6.5, BUSY), (17.0, GPU)],
                 ),
