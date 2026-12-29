@@ -242,10 +242,15 @@ struct DecodeJob {
 
 struct DecodeResult {
     index: usize,
-    image: std::result::Result<egui::ColorImage, String>,
-    /// See `CachedTexture::source_size`.
-    source_size: Option<(u32, u32)>,
+    picture: std::result::Result<DecodedPicture, String>,
     _memory_permit: Option<DecodeMemoryPermit>,
+}
+
+#[derive(Debug)]
+struct DecodedPicture {
+    pixels: egui::ColorImage,
+    /// See `CachedTexture::source_size`.
+    source_size: (u32, u32),
 }
 
 struct DecodeMemoryBudget {
@@ -367,7 +372,7 @@ impl DecodeService {
                     };
                     tracing::debug!(
                         path = %claim.key.path.display(),
-                        ok = result.image.is_ok(),
+                        ok = result.picture.is_ok(),
                         "decoded"
                     );
                     if claim.finish(result) && !suspended.load(Ordering::Acquire) {
@@ -430,8 +435,7 @@ fn catch_decode_panic(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|_| {
         Some(DecodeResult {
             index,
-            image: Err("the decoder crashed".to_owned()),
-            source_size: None,
+            picture: Err("the decoder crashed".to_owned()),
             _memory_permit: None,
         })
     })
@@ -464,8 +468,7 @@ fn run_decode(
     let failed = |error: String| {
         Some(DecodeResult {
             index: job.index,
-            image: Err(error),
-            source_size: None,
+            picture: Err(error),
             _memory_permit: None,
         })
     };
@@ -487,8 +490,7 @@ fn run_decode(
                 return None;
             }
             decode_rgba_capped_cancellable(&key.path, job.cap, cancelled).map(|decoded| {
-                decoded
-                    .map(|DecodedImage { image, source_size }| (image, Some(source_size), permit))
+                decoded.map(|DecodedImage { image, source_size }| (image, source_size, permit))
             })
         }
         // FFmpeg may retain a native-resolution source frame while producing
@@ -505,7 +507,7 @@ fn run_decode(
                          image,
                          source_size,
                          permit,
-                     }| (image, Some(source_size), permit),
+                     }| (image, source_size, permit),
                 )
             })
         }
@@ -516,12 +518,10 @@ fn run_decode(
     match decoded {
         Ok(Some((image, source_size, permit))) => Some(DecodeResult {
             index: job.index,
-            // Anything smaller than the cap was not scaled down.
-            source_size: source_size.or_else(|| {
-                let (width, height) = image.dimensions();
-                (width.max(height) < job.cap).then_some((width, height))
+            picture: Ok(DecodedPicture {
+                pixels: color_image_from_rgba(image),
+                source_size,
             }),
-            image: Ok(color_image_from_rgba(image)),
             _memory_permit: Some(permit),
         }),
         Ok(None) => None,
@@ -601,9 +601,8 @@ fn preview_decode_allowed(
 struct CachedTexture {
     handle: egui::TextureHandle,
     /// Size of the whole picture as displayed, before it was scaled down to
-    /// this texture. Tells how large another variant of it will be. `None`
-    /// if the decoder did not say.
-    source_size: Option<(u32, u32)>,
+    /// this texture. Tells how large another variant of it will be.
+    source_size: (u32, u32),
 }
 
 struct TextureCache {
@@ -656,7 +655,7 @@ impl TextureCache {
         self.entries.get(key)
     }
 
-    fn put(&mut self, key: TexKey, handle: egui::TextureHandle, source_size: Option<(u32, u32)>) {
+    fn put(&mut self, key: TexKey, handle: egui::TextureHandle, source_size: (u32, u32)) {
         self.resident_bytes = self
             .resident_bytes
             .saturating_add(texture_byte_len(&handle));
@@ -2344,8 +2343,11 @@ impl GuiApp {
             {
                 continue;
             }
-            match result.image {
-                Ok(color) => {
+            match result.picture {
+                Ok(DecodedPicture {
+                    pixels: color,
+                    source_size,
+                }) => {
                     let texture_bytes = u64::try_from(color.pixels.len())
                         .unwrap_or(u64::MAX)
                         .saturating_mul(4);
@@ -2379,8 +2381,7 @@ impl GuiApp {
                         color,
                         egui::TextureOptions::LINEAR,
                     );
-                    self.textures(key.variant)
-                        .put(key, handle, result.source_size);
+                    self.textures(key.variant).put(key, handle, source_size);
                 }
                 Err(error) => {
                     self.failed.insert(key, error);
@@ -4191,7 +4192,7 @@ impl GuiApp {
             .or_else(|| self.previews.get(&key).map(|cached| cached.handle.clone()))
             .map(|handle| {
                 let size = handle.size_vec2();
-                (handle, Some(size))
+                (handle, size)
             });
         let explained = self.vram_failed.contains_key(&key) || self.failed.contains_key(&key);
         let picture = if ready.is_none() && !explained {
@@ -4203,17 +4204,7 @@ impl GuiApp {
         if let Some((handle, size)) = picture {
             let (container_rect, _response) =
                 ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
-            let draw = match size {
-                Some(size) => {
-                    size * preview_scale(self.state.zoom_mode, container_rect.size(), size)
-                }
-                // Scaled down from an unknown size: most likely large enough
-                // to fill the view.
-                None => {
-                    let size = handle.size_vec2();
-                    size * preview_scale(ZoomMode::Fit, container_rect.size(), size)
-                }
-            };
+            let draw = size * preview_scale(self.state.zoom_mode, container_rect.size(), size);
             self.preview_pan.limit = if self.state.zoom_mode == ZoomMode::OriginalPixels {
                 ((draw - container_rect.size()) * 0.5).max(egui::Vec2::ZERO)
             } else {
@@ -4267,11 +4258,8 @@ impl GuiApp {
 
     /// The best cached texture to show while the preview `key` is decoded,
     /// with the size that preview will have, so that it is drawn exactly where
-    /// the preview will be. The size is `None` if it cannot be told.
-    fn preview_placeholder(
-        &mut self,
-        key: &TexKey,
-    ) -> Option<(egui::TextureHandle, Option<egui::Vec2>)> {
+    /// the preview will be.
+    fn preview_placeholder(&mut self, key: &TexKey) -> Option<(egui::TextureHandle, egui::Vec2)> {
         let cap = key.variant.decode_cap(self.max_texture_side);
         [Variant::Original, Variant::Fit, Variant::Thumb]
             .into_iter()
@@ -4284,11 +4272,8 @@ impl GuiApp {
                 self.textures(variant).get(&other).cloned()
             })
             .map(|cached| {
-                let size = cached.source_size.map(|source_size| {
-                    let (width, height) = capped_dimensions(source_size, cap);
-                    egui::vec2(width as f32, height as f32)
-                });
-                (cached.handle, size)
+                let (width, height) = capped_dimensions(cached.source_size, cap);
+                (cached.handle, egui::vec2(width as f32, height as f32))
             })
     }
 
@@ -5803,8 +5788,11 @@ mod tests {
         );
         for entry in &app.state.entries {
             for variant in [Variant::Original, Variant::Fit] {
-                app.previews
-                    .put(TexKey::for_entry(entry, variant, 0), texture.clone(), None);
+                app.previews.put(
+                    TexKey::for_entry(entry, variant, 0),
+                    texture.clone(),
+                    (1, 1),
+                );
             }
         }
         app
@@ -6048,7 +6036,8 @@ mod tests {
                     let cap = variant.decode_cap(2048);
                     let job = DecodeJob { index: 0, cap };
                     let result = run_decode(&key, &job, &budget, &|| false).unwrap();
-                    (key, result.image.unwrap().size, result.source_size)
+                    let picture = result.picture.unwrap();
+                    (key, picture.pixels.size, picture.source_size)
                 };
                 let decodes = [Variant::Thumb, Variant::Fit, Variant::Original].map(decode);
                 for (zoom, variants) in [
@@ -6077,10 +6066,8 @@ mod tests {
                                 .iter()
                                 .find(|(key, ..)| key.variant == variant)
                                 .unwrap();
-                            let result = DecodeResult {
-                                source_size: *source_size,
-                                ..decoded(0, *size)
-                            };
+                            let mut result = decoded(0, *size);
+                            result.picture.as_mut().unwrap().source_size = *source_size;
                             app.decoder.queue.complete(key.clone(), result);
                             time += 1.0;
                             let output = frame_output(&mut app, &ctx, true, time);
@@ -6133,7 +6120,7 @@ mod tests {
                 ..key.clone()
             },
             thumb,
-            Some((1000, 800)),
+            (1000, 800),
         );
         let size = egui::vec2(600.0, 400.0);
         let modifiers = egui::Modifiers::CTRL | egui::Modifiers::ALT;
@@ -6169,7 +6156,7 @@ mod tests {
         pan_frame(&mut app, &ctx, moved, none, size);
         assert_eq!(app.preview_pan.offset, egui::vec2(100.0, 30.0));
 
-        app.previews.put(key, original, Some((1000, 800)));
+        app.previews.put(key, original, (1000, 800));
         pan_frame(&mut app, &ctx, vec![], none, size);
         assert_eq!(app.preview_pan.offset, egui::vec2(100.0, 30.0));
         assert_eq!(app.preview_pan.limit, limit);
@@ -6180,50 +6167,40 @@ mod tests {
     }
 
     #[test]
-    fn a_placeholder_of_unknown_size_fills_the_view() {
-        for zoom in [
-            ZoomMode::Fit,
-            ZoomMode::OriginalPixels,
-            ZoomMode::OriginalPixelsMaxWindow,
-        ] {
-            let (mut app, queue, ctx) = many_images_app(1, 0, ViewMode::Preview);
-            app.state.zoom_mode = zoom;
-            let key = TexKey::for_entry(&app.state.entries[0], Variant::Thumb, 0);
-            queue.complete(key, decoded(0, [320, 180]));
-
-            let output = frame_output(&mut app, &ctx, true, 0.0);
-
-            let (_, rect) = drawn_picture(&output).unwrap();
-            assert!(rect.width() > 1200.0, "{zoom:?}: {rect:?}");
-            assert!((rect.aspect_ratio() - 16.0 / 9.0).abs() < 0.01);
-            assert_eq!(app.preview_pan.limit, egui::Vec2::ZERO);
-        }
-    }
-
-    #[test]
-    fn a_video_frame_below_the_cap_tells_its_own_source_size() {
+    fn a_video_placeholder_has_the_size_of_the_final_preview() {
         let temp = tempdir().unwrap();
-        let path = temp.path().join("small.mp4");
+        // Wide pixels, so the picture is shown at 1000x360.
+        let path = temp.path().join("clip.mp4");
         let status = std::process::Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi"])
-            .args(["-i", "color=c=blue:s=64x32:d=0.2", "-frames:v", "2"])
-            .args(["-pix_fmt", "yuv420p", "-y"])
+            .args(["-i", "color=c=blue:s=500x360:d=0.2,setsar=2"])
+            .args(["-frames:v", "2", "-pix_fmt", "yuv420p", "-y"])
             .arg(&path)
             .status()
             .expect("FFmpeg is required for the video tests");
         assert!(status.success(), "FFmpeg failed to generate the test video");
         let entry = media_entry(path, MediaKind::Video(VideoKind::Mp4), 0);
-        let key = TexKey::for_entry(&entry, Variant::Thumb, 0);
-        let job = DecodeJob {
-            index: 0,
-            cap: THUMB_CAP,
-        };
         let budget = DecodeMemoryBudget::new(64 * 1024 * 1024);
 
-        let result = run_decode(&key, &job, &budget, &|| false).unwrap();
+        for (variant, size) in [
+            (Variant::Thumb, [320, 115]),
+            (Variant::Fit, [1000, 360]),
+            (Variant::Original, [1000, 360]),
+        ] {
+            let key = TexKey::for_entry(&entry, variant, 0);
+            let cap = variant.decode_cap(2048);
+            let job = DecodeJob { index: 0, cap };
 
-        assert_eq!(result.image.unwrap().size, [64, 32]);
-        assert_eq!(result.source_size, Some((64, 32)));
+            let picture = run_decode(&key, &job, &budget, &|| false)
+                .unwrap()
+                .picture
+                .unwrap();
+
+            assert_eq!(picture.pixels.size, size);
+            assert_eq!(picture.source_size, (1000, 360));
+            let predicted = capped_dimensions(picture.source_size, cap);
+            assert_eq!([predicted.0 as usize, predicted.1 as usize], size);
+        }
     }
 
     #[test]
@@ -6414,8 +6391,8 @@ mod tests {
             )
         };
 
-        cache.put(key("first.png"), texture("first"), None);
-        cache.put(key("second.png"), texture("second"), None);
+        cache.put(key("first.png"), texture("first"), (1, 1));
+        cache.put(key("second.png"), texture("second"), (1, 1));
 
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.resident_bytes, 16);
@@ -6443,8 +6420,8 @@ mod tests {
             )
         };
 
-        cache.put(key("first.png"), texture("capacity-first"), None);
-        cache.put(key("second.png"), texture("capacity-second"), None);
+        cache.put(key("first.png"), texture("capacity-first"), (1, 1));
+        cache.put(key("second.png"), texture("capacity-second"), (1, 1));
 
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.resident_bytes, 16);
@@ -6489,7 +6466,7 @@ mod tests {
         let budget = &app.decoder.memory_budget;
         let result = run_decode(&claim.key, &claim.job, budget, &|| false).unwrap();
 
-        assert_eq!(result.image.unwrap().size, [100, 67]);
+        assert_eq!(result.picture.unwrap().pixels.size, [100, 67]);
     }
 
     #[test]
@@ -6568,7 +6545,7 @@ mod tests {
         let result = catch_decode_panic(3, || panic!("broken file")).unwrap();
 
         assert_eq!(result.index, 3);
-        assert_eq!(result.image.unwrap_err(), "the decoder crashed");
+        assert_eq!(result.picture.unwrap_err(), "the decoder crashed");
         assert!(catch_decode_panic(3, || None).is_none());
     }
 
@@ -6910,8 +6887,10 @@ mod tests {
     fn decoded(index: usize, size: [usize; 2]) -> DecodeResult {
         DecodeResult {
             index,
-            image: Ok(egui::ColorImage::new(size, egui::Color32::WHITE)),
-            source_size: None,
+            picture: Ok(DecodedPicture {
+                pixels: egui::ColorImage::new(size, egui::Color32::WHITE),
+                source_size: (size[0] as u32, size[1] as u32),
+            }),
             _memory_permit: None,
         }
     }
@@ -7178,7 +7157,7 @@ mod tests {
             )
         };
         for name in ["a.png", "b.png", "c.png"] {
-            cache.put(key(name), texture(name), None);
+            cache.put(key(name), texture(name), (1, 1));
         }
         cache.get(&key("a.png"));
 
@@ -7190,7 +7169,7 @@ mod tests {
 
         cache.restore_default_budget();
         for name in ["b.png", "c.png"] {
-            cache.put(key(name), texture(name), None);
+            cache.put(key(name), texture(name), (1, 1));
         }
         assert_eq!(cache.entries.len(), 3);
         assert_eq!(cache.max_bytes, 1024);
@@ -9689,7 +9668,7 @@ mod tests {
             app.thumbs.put(
                 TexKey::for_entry(entry, Variant::Thumb, 0),
                 texture.clone(),
-                None,
+                (1, 1),
             );
         }
         fs::write(&changed, b"replacement content").unwrap();
