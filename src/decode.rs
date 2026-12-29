@@ -232,10 +232,15 @@ fn decode_rgba_capped_with_limit(
     if cancelled() {
         return Ok(None);
     }
-    let Some(SourceImage { image, size }) = decode_source(path, cap, limit, cancelled)? else {
+    let Some(SourceImage {
+        image,
+        size,
+        has_alpha,
+    }) = decode_source(path, cap, limit, cancelled)?
+    else {
         return Ok(None);
     };
-    let image = shrink_to_cap(image, cap)?;
+    let image = shrink_to_cap(image, has_alpha, cap)?;
     if cancelled() {
         return Ok(None);
     }
@@ -252,8 +257,9 @@ fn decode_rgba_capped_with_limit(
     Ok((!cancelled()).then_some(decoded))
 }
 
-/// Scale an image down so that neither axis exceeds `cap`.
-fn shrink_to_cap(image: DynamicImage, cap: u32) -> Result<DynamicImage> {
+/// Scale an image down so that neither axis exceeds `cap`. Without `has_alpha`,
+/// an alpha channel is taken to be opaque.
+fn shrink_to_cap(image: DynamicImage, has_alpha: bool, cap: u32) -> Result<DynamicImage> {
     let size = (image.width(), image.height());
     let (width, height) = capped_dimensions(size, cap);
     if (width, height) == size {
@@ -269,7 +275,7 @@ fn shrink_to_cap(image: DynamicImage, cap: u32) -> Result<DynamicImage> {
     // Averaging colours weighted by alpha keeps the hidden colour of transparent
     // pixels out of the edges next to them. Doing it here instead of in the
     // resizer reuses `image`, where that would allocate a copy.
-    let alpha = image.color().has_alpha().then(MulDiv::new);
+    let alpha = has_alpha.then(MulDiv::new);
     if let Some(alpha) = &alpha {
         alpha.multiply_alpha_inplace(&mut image)?;
     }
@@ -313,6 +319,9 @@ struct SourceImage {
     image: DynamicImage,
     /// Full size, however far the JPEG decode scaled the image down.
     size: (u32, u32),
+    /// Whether pixels may be transparent. False for a JPEG, although it is
+    /// decoded to RGBA.
+    has_alpha: bool,
 }
 
 /// Decode to an image no smaller than its size at `cap` while doing as little
@@ -362,8 +371,11 @@ fn decode_source(
     if cancelled() {
         return Ok(None);
     }
-    let size = (image.width(), image.height());
-    Ok(Some(SourceImage { image, size }))
+    Ok(Some(SourceImage {
+        size: (image.width(), image.height()),
+        has_alpha: image.color().has_alpha(),
+        image,
+    }))
 }
 
 /// EXIF orientations 5..=8 rotate the image by 90°, swapping its display axes.
@@ -429,6 +441,7 @@ fn decode_jpeg_scaled(
     Ok(Some(SourceImage {
         image: DynamicImage::ImageRgba8(rgba),
         size,
+        has_alpha: false,
     }))
 }
 
@@ -533,7 +546,9 @@ mod tests {
                 for cap in [255, 166, 32, 1] {
                     let color = image.color();
                     let expected = image.resize(cap, cap, Triangle).to_rgba8();
-                    let actual = into_rgba8(shrink_to_cap(image.clone(), cap).unwrap());
+                    let actual = into_rgba8(
+                        shrink_to_cap(image.clone(), image.color().has_alpha(), cap).unwrap(),
+                    );
 
                     assert_eq!(actual.dimensions(), expected.dimensions());
                     // One step for each time a colour is rounded.
@@ -569,7 +584,7 @@ mod tests {
             Rgb([if (x + y) % 2 == 0 { 4.0 } else { 0.0 }; 3])
         });
 
-        let shrunk = into_rgba8(shrink_to_cap(DynamicImage::ImageRgb32F(image), 8).unwrap());
+        let shrunk = into_rgba8(shrink_to_cap(DynamicImage::ImageRgb32F(image), false, 8).unwrap());
 
         assert_eq!(shrunk.get_pixel(4, 4), &Rgba([255; 4]));
     }
@@ -585,7 +600,7 @@ mod tests {
             })
         }));
         for image in [DynamicImage::ImageRgba16(image.to_rgba16()), image] {
-            let shrunk = into_rgba8(shrink_to_cap(image, 70).unwrap());
+            let shrunk = into_rgba8(shrink_to_cap(image, true, 70).unwrap());
 
             let mut blended = 0;
             for Rgba([red, green, blue, alpha]) in shrunk.pixels() {

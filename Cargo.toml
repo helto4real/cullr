@@ -21,7 +21,7 @@ image = { version = "0.25", default-features = true }
 turbojpeg = "1"
 # SIMD resizing, detected at run time. Without rayon, because the decode workers
 # already use every core.
-fast_image_resize = { version = "5.5", features = ["image"] }
+fast_image_resize = { version = "6.2", features = ["image"] }
 ffmpeg-next = { version = "8.1.0", default-features = true }
 # Image clipboard writes run on a worker thread, with Wayland data-control
 # support so copied images reach native Wayland apps.
