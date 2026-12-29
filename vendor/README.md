@@ -64,7 +64,8 @@ The new code, below `src/`:
 - `native/glow_integration/draw_device.rs`: the change itself. It opens the new
   context and painter first, then moves the textures, then closes the old ones;
 - `native/glow_integration/draw_device/texture_transfer.rs`: carries egui's
-  textures over, one at a time and with the same ids;
+  textures over with the same ids, in batches of 64 MiB. Each batch waits for
+  the GPU once: one texture at a time takes seconds when it is busy;
 - `native/glow_integration/draw_device/canvas.rs`: the software context and the
   pbuffer that it draws into;
 - `native/glow_integration/draw_device/shm_presenter.rs`: copies the picture to
