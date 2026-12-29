@@ -14,8 +14,9 @@ an explicit confirmation step.
 - Shows a large preview view and a thumbnail grid view for fast review.
 - Adds a file browser view with a folder/file list beside the preview or
   gallery pane.
-- Decodes images on worker threads and uploads them as GPU textures, so the
-  window can resize without re-decoding every frame.
+- Decodes images on worker threads, for the size they are shown at, and uploads
+  them as GPU textures, so the window can resize without re-decoding every
+  frame.
 - Uses libjpeg-turbo scaled decode for large JPEG previews, with other formats
   decoded through the Rust `image` crate, and scales both to size with SIMD.
 - Uses linked FFmpeg libraries for video thumbnails and playback.
@@ -308,6 +309,14 @@ visible grid cells before the rows around them, favouring the direction you move
 or scroll in. Moving on drops queued decodes that are no longer needed. Until a
 preview is ready, its thumbnail or another cached version is shown in its place,
 at the size the preview will have.
+
+Previews fitted into the window are decoded to one and a half times the pixels
+they cover along each edge, at most 3840. That stays sharp, and in a window that
+covers half of a 4K screen a photo takes about a third of the video memory it
+would at 3840. When the window grows, as with `f`, the preview at hand is shown
+until a sharper one replaces it, which is decoded once the size has been steady
+for 150 ms. Dragging an edge therefore starts no decodes. When the window
+shrinks, the larger previews are kept.
 
 Decode results and new video frames request repaint when ready. Waiting for work
 does not continuously redraw the window. Video retains only the latest pending

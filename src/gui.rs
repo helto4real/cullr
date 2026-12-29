@@ -2,9 +2,10 @@
 //!
 //! Replaces the terminal UI with a native window. Reuses the whole non-terminal
 //! core — directory scanning, sorting, the delete queue, navigation/zoom state,
-//! and the JPEG-accelerated decode pipeline. Images decode once on worker
-//! threads and upload as GPU textures, so the GPU rescales to any window size
-//! for free (no terminal graphics protocol, no per-frame re-transmission).
+//! and the JPEG-accelerated decode pipeline. Images decode on worker threads,
+//! for the size they are shown at, and upload as GPU textures. The GPU rescales
+//! them while the window changes size; they are decoded again only once it has
+//! settled at one that needs more pixels.
 
 use std::{
     cell::Cell,
@@ -41,7 +42,7 @@ use crate::{
         estimated_color_image_decode_bytes,
     },
     decode_queue::DecodeQueue,
-    decode_size::{DecodeSize, capped_dimensions},
+    decode_size::{DecodeSize, Pane, capped_dimensions},
     delete,
     draw_controller::DrawController,
     draw_policy::{CpuReason, Decision, Event as DrawEvent},
@@ -65,8 +66,7 @@ use crate::{
 #[cfg(test)]
 use crate::refresh::prepare_media_refresh;
 
-/// Long-edge cap for fit-to-window decodes. A fit view never needs more pixels
-/// than a high-DPI monitor; the GPU handles any further downscaling.
+/// Long-edge cap for fit-to-window decodes, however large the window is.
 const FIT_CAP: u32 = 3840;
 const APP_IDENTITY: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
 /// Long-edge cap for grid thumbnails.
@@ -207,8 +207,8 @@ impl Variant {
         }
     }
 
-    /// Longest edge to decode at: the cap, bounded by the GPU's largest
-    /// texture so actual-size images can always be uploaded.
+    /// The longest edge a texture may have: the cap, bounded by the GPU's
+    /// largest texture so actual-size images can always be uploaded.
     fn decode_cap(self, max_texture_side: u32) -> u32 {
         self.cap().min(max_texture_side.max(1))
     }
@@ -237,17 +237,16 @@ impl TexKey {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DecodeJob {
     /// Where the entry was in the view when requested; checked first when
     /// the result arrives, so matching it to the view is usually O(1).
     index: usize,
-    /// See `Variant::decode_cap`.
-    cap: u32,
+    size: DecodeSize,
 }
 
 struct DecodeResult {
-    index: usize,
+    job: DecodeJob,
     picture: std::result::Result<DecodedPicture, String>,
     _memory_permit: Option<DecodeMemoryPermit>,
 }
@@ -371,14 +370,15 @@ impl DecodeService {
                     if cancelled() {
                         continue;
                     }
-                    let Some(result) = catch_decode_panic(claim.job.index, || {
+                    let Some(result) = catch_decode_panic(claim.job, || {
                         run_decode(&claim.key, &claim.job, &memory_budget, &cancelled)
                     }) else {
                         continue;
                     };
                     tracing::debug!(
                         path = %claim.key.path.display(),
-                        ok = result.picture.is_ok(),
+                        size = ?claim.job.size,
+                        texture = ?result.picture.as_ref().ok().map(|picture| picture.pixels.size),
                         "decoded"
                     );
                     if claim.finish(result) && !suspended.load(Ordering::Acquire) {
@@ -435,12 +435,12 @@ impl Drop for DecodeService {
 /// Report a decoder that panics on a broken file as a failed decode, so the
 /// pool keeps its worker.
 fn catch_decode_panic(
-    index: usize,
+    job: DecodeJob,
     decode: impl FnOnce() -> Option<DecodeResult>,
 ) -> Option<DecodeResult> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|_| {
         Some(DecodeResult {
-            index,
+            job,
             picture: Err("the decoder crashed".to_owned()),
             _memory_permit: None,
         })
@@ -473,18 +473,17 @@ fn run_decode(
 ) -> Option<DecodeResult> {
     let failed = |error: String| {
         Some(DecodeResult {
-            index: job.index,
+            job: *job,
             picture: Err(error),
             _memory_permit: None,
         })
     };
     let decoded = match &key.media_kind {
         MediaKind::Image(_) => {
-            let reservation =
-                match estimated_color_image_decode_bytes(&key.path, DecodeSize::Capped(job.cap)) {
-                    Ok(reservation) => reservation,
-                    Err(error) => return failed(format!("{error:#}")),
-                };
+            let reservation = match estimated_color_image_decode_bytes(&key.path, job.size) {
+                Ok(reservation) => reservation,
+                Err(error) => return failed(format!("{error:#}")),
+            };
             if cancelled() {
                 return None;
             }
@@ -496,38 +495,35 @@ fn run_decode(
             if cancelled() {
                 return None;
             }
-            decode_rgba_cancellable(&key.path, DecodeSize::Capped(job.cap), cancelled).map(
-                |decoded| {
-                    decoded.map(|DecodedImage { image, source_size }| (image, source_size, permit))
-                },
-            )
+            decode_rgba_cancellable(&key.path, job.size, cancelled).map(|decoded| {
+                decoded.map(|DecodedImage { image, source_size }| (image, source_size, permit))
+            })
         }
         // FFmpeg may retain a native-resolution source frame while producing
         // the scaled RGBA frame, so the reservation covers the stream's native
         // frames, which are known only once it is open. A stream larger than
         // the whole budget decodes alone rather than failing.
-        MediaKind::Video(_) => video::decode_first_frame_rgba_reserving(
-            &key.path,
-            DecodeSize::Capped(job.cap),
-            cancelled,
-            |bytes| Ok(budget.acquire_cancellable(bytes.clamp(1, budget.capacity), cancelled)?),
-        )
-        .map(|decoded| {
-            decoded.map(
-                |video::FirstFrame {
-                     image,
-                     source_size,
-                     permit,
-                 }| (image, source_size, permit),
-            )
-        }),
+        MediaKind::Video(_) => {
+            video::decode_first_frame_rgba_reserving(&key.path, job.size, cancelled, |bytes| {
+                Ok(budget.acquire_cancellable(bytes.clamp(1, budget.capacity), cancelled)?)
+            })
+            .map(|decoded| {
+                decoded.map(
+                    |video::FirstFrame {
+                         image,
+                         source_size,
+                         permit,
+                     }| (image, source_size, permit),
+                )
+            })
+        }
     };
     if cancelled() {
         return None;
     }
     match decoded {
         Ok(Some((image, source_size, permit))) => Some(DecodeResult {
-            index: job.index,
+            job: *job,
             picture: Ok(DecodedPicture {
                 pixels: color_image_from_rgba(image),
                 source_size,
@@ -613,6 +609,18 @@ struct CachedTexture {
     /// Size of the whole picture as displayed, before it was scaled down to
     /// this texture. Decides how large it is drawn.
     source_size: (u32, u32),
+    /// The size it was last decoded for, even if that gave no larger texture.
+    decoded_for: DecodeSize,
+}
+
+impl CachedTexture {
+    /// Whether decoding it for `size` would be of no use. That it was decoded
+    /// for this very size settles it, whatever came of it: a texture that keeps
+    /// falling short must not be decoded over and over.
+    fn is_enough(&self, size: DecodeSize) -> bool {
+        let [width, height] = self.handle.size();
+        self.decoded_for == size || size.is_met_by((width as u32, height as u32), self.source_size)
+    }
 }
 
 struct TextureCache {
@@ -651,9 +659,18 @@ impl TextureCache {
         }
     }
 
-    /// Whether `key` is cached; if so it becomes the most recently used.
-    fn touch(&mut self, key: &TexKey) -> bool {
-        self.entries.get(key).is_some()
+    /// Keep the cached texture of `key` instead of a new one with this many
+    /// pixels, decoded for `size`, unless the new one is larger. An older
+    /// decode for a smaller pane may finish last.
+    fn keeps(&mut self, key: &TexKey, pixels: usize, size: DecodeSize) -> bool {
+        self.entries.peek_mut(key).is_some_and(|cached| {
+            let [width, height] = cached.handle.size();
+            let keeps = width * height >= pixels;
+            if keeps {
+                cached.decoded_for = size;
+            }
+            keeps
+        })
     }
 
     #[cfg(test)]
@@ -674,18 +691,16 @@ impl TextureCache {
         }
     }
 
+    /// The texture of `key`, which becomes the most recently used.
     fn get(&mut self, key: &TexKey) -> Option<&CachedTexture> {
         self.entries.get(key)
     }
 
-    fn put(&mut self, key: TexKey, handle: egui::TextureHandle, source_size: (u32, u32)) {
+    /// Add a texture, in place of any other with the same key.
+    fn put(&mut self, key: TexKey, cached: CachedTexture) {
         self.resident_bytes = self
             .resident_bytes
-            .saturating_add(texture_byte_len(&handle));
-        let cached = CachedTexture {
-            handle,
-            source_size,
-        };
+            .saturating_add(texture_byte_len(&cached.handle));
         if let Some((_key, replaced)) = self.entries.push(key, cached) {
             self.resident_bytes = self
                 .resident_bytes
@@ -736,6 +751,7 @@ struct GuiApp {
     status: String,
     right_pane_error: Option<String>,
     preview_pan: PreviewPan,
+    preview_pane: Pane,
     /// Largest texture edge the renderer accepts, read from egui every frame.
     max_texture_side: u32,
     grid_cols: usize,
@@ -1047,6 +1063,7 @@ impl GuiApp {
             status,
             right_pane_error: None,
             preview_pan: PreviewPan::default(),
+            preview_pane: Pane::default(),
             max_texture_side: u32::MAX,
             grid_cols: 1,
             grid_rows: 1,
@@ -2232,13 +2249,34 @@ impl GuiApp {
         }
     }
 
-    fn ensure_requested(&mut self) {
-        let wanted = self.wanted_decodes();
+    /// Ask for what the view as just laid out needs decoded.
+    fn ensure_requested(&mut self, ctx: &egui::Context) {
+        let settles_in = self
+            .preview_pane
+            .settles_in(ctx.input(|input| input.time))
+            .filter(|_| self.state.mode == ViewMode::Preview);
+        let wanted = self.wanted_decodes(settles_in.is_none());
         self.decoder.request(wanted);
+        // Nothing else wakes the window when the user lets go of its edge.
+        if let Some(settles_in) = settles_in
+            && self.window_focused
+        {
+            ctx.request_repaint_after(settles_in);
+        }
+    }
+
+    /// How large to decode a variant for the current view.
+    fn decode_size(&self, variant: Variant) -> DecodeSize {
+        let cap = variant.decode_cap(self.max_texture_side);
+        match (variant, self.preview_pane.size()) {
+            (Variant::Fit, Some(pane)) => DecodeSize::Shown { pane, cap },
+            _ => DecodeSize::Capped(cap),
+        }
     }
 
     /// Everything the current view still needs decoded, most important first.
-    fn wanted_decodes(&mut self) -> Vec<(TexKey, DecodeJob)> {
+    /// Textures that are only too small wait until the pane `is_settled`.
+    fn wanted_decodes(&mut self, is_settled: bool) -> Vec<(TexKey, DecodeJob)> {
         if self.preview_work_is_suspended()
             || self.browser_selected_is_unsupported()
             || self.right_pane_error.is_some()
@@ -2259,7 +2297,7 @@ impl GuiApp {
         };
         self.thumbs
             .set_max_bytes(self.thumb_budget().max(cells * THUMB_MAX_BYTES));
-        let cap = variant.decode_cap(self.max_texture_side);
+        let size = self.decode_size(variant);
         let mut wanted = Vec::with_capacity(indices.len());
         // Least important first, so cached textures end up most recently used
         // in order of importance: the cache then evicts what is no longer
@@ -2269,11 +2307,12 @@ impl GuiApp {
                 continue;
             };
             let key = TexKey::for_entry(entry, variant, self.decode_generation);
-            if !self.textures(variant).touch(&key)
-                && !self.failed.contains_key(&key)
-                && !self.vram_failed.contains_key(&key)
-            {
-                wanted.push((key, DecodeJob { index, cap }));
+            let will_do = self
+                .textures(variant)
+                .get(&key)
+                .is_some_and(|cached| !is_settled || cached.is_enough(size));
+            if !will_do && !self.failed.contains_key(&key) && !self.vram_failed.contains_key(&key) {
+                wanted.push((key, DecodeJob { index, size }));
             }
         }
         wanted.reverse();
@@ -2361,7 +2400,7 @@ impl GuiApp {
                     && entry.media_kind == key.media_kind
             };
             if self.preview_work_is_suspended()
-                || !(self.state.entries.get(result.index).is_some_and(shows)
+                || !(self.state.entries.get(result.job.index).is_some_and(shows)
                     || self.state.entries.iter().any(shows))
             {
                 continue;
@@ -2370,7 +2409,7 @@ impl GuiApp {
             // shown preview from the single-entry cache; drop it instead.
             if self.vram_pressure
                 && key.variant != Variant::Thumb
-                && result.index != self.state.current_index
+                && result.job.index != self.state.current_index
             {
                 continue;
             }
@@ -2382,6 +2421,13 @@ impl GuiApp {
                     // The CPU takes smaller textures than most GPUs, and the
                     // window may have moved there since this was requested.
                     if color.size[0].max(color.size[1]) > self.max_texture_side as usize {
+                        continue;
+                    }
+                    let size = result.job.size;
+                    if self
+                        .textures(key.variant)
+                        .keeps(&key, color.pixels.len(), size)
+                    {
                         continue;
                     }
                     let texture_bytes = u64::try_from(color.pixels.len())
@@ -2420,7 +2466,14 @@ impl GuiApp {
                         color,
                         egui::TextureOptions::LINEAR,
                     );
-                    self.textures(key.variant).put(key, handle, source_size);
+                    self.textures(key.variant).put(
+                        key,
+                        CachedTexture {
+                            handle,
+                            source_size,
+                            decoded_for: size,
+                        },
+                    );
                 }
                 Err(error) => {
                     self.failed.insert(key, error);
@@ -2770,6 +2823,9 @@ impl GuiApp {
         self.selection_autoplay_armed = selection_autoplay_armed;
         let handle = video::spawn_playback_with_repaint(
             path.clone(),
+            // Unlike previews, whatever the size of the pane. swscale converts
+            // a 4K frame at its own size in 2-4 ms, but needs 9-12 ms to shrink
+            // it as sharply as a preview, which saves 1-2 ms of uploading.
             FIT_CAP,
             self.video_muted,
             start_at,
@@ -4217,6 +4273,16 @@ impl GuiApp {
             draw_unsupported_file_message(ui, &entry.path);
             return;
         }
+        self.draw_media(ui);
+    }
+
+    /// Fill the rest of the media pane with the preview or a grid.
+    fn draw_media(&mut self, ui: &mut egui::Ui) {
+        // Measured in the grid too: a double click there opens the preview.
+        let size = ui.available_size() * ui.ctx().pixels_per_point();
+        let now = ui.input(|input| input.time);
+        self.preview_pane
+            .lay_out((size.x.ceil() as u32, size.y.ceil() as u32), now);
         match self.state.mode {
             ViewMode::Preview => self.draw_preview(ui),
             ViewMode::Grid | ViewMode::DeleteQueueGrid => self.draw_grid(ui),
@@ -4909,8 +4975,6 @@ impl GuiApp {
         profile.mark("texture-uploads");
         self.drain_video_events(ctx);
         profile.mark("video-events");
-        self.ensure_requested();
-        profile.mark("decode-requests");
 
         let right_mode = match self.state.mode {
             ViewMode::Preview => "preview",
@@ -4988,16 +5052,16 @@ impl GuiApp {
                     if self.state.browser.is_some() {
                         self.draw_browser_right_pane(ui);
                     } else {
-                        match self.state.mode {
-                            ViewMode::Preview => self.draw_preview(ui),
-                            ViewMode::Grid | ViewMode::DeleteQueueGrid => self.draw_grid(ui),
-                        }
+                        self.draw_media(ui);
                     }
                 });
             })
             .response
             .rect;
         profile.mark("media-pane");
+        // Now that the pane has a size, also in the very first frame.
+        self.ensure_requested(ctx);
+        profile.mark("decode-requests");
         // Clicking a pane also claims keyboard focus for it.
         if self.state.browser.is_some() {
             let press_origin = ctx.input(|input| {
@@ -6018,8 +6082,7 @@ mod tests {
             for variant in [Variant::Original, Variant::Fit] {
                 app.previews.put(
                     TexKey::for_entry(entry, variant, 0),
-                    texture.clone(),
-                    (size[0] as u32, size[1] as u32),
+                    cached(texture.clone(), (size[0] as u32, size[1] as u32)),
                 );
             }
         }
@@ -6259,24 +6322,28 @@ mod tests {
                 image::RgbImage::new(width, height).save(&path).unwrap();
                 let entry = media_entry(path, MediaKind::Image(ImageKind::Png), 0);
                 let budget = DecodeMemoryBudget::new(decode_memory_limit());
-                let decode = |variant: Variant| {
+                let decode = |variant: Variant, size: DecodeSize| {
                     let key = TexKey::for_entry(&entry, variant, 0);
-                    let cap = variant.decode_cap(2048);
-                    let job = DecodeJob { index: 0, cap };
+                    let job = DecodeJob { index: 0, size };
                     let result = run_decode(&key, &job, &budget, &|| false).unwrap();
-                    let picture = result.picture.unwrap();
-                    (key, picture.pixels.size, picture.source_size)
+                    (key, result.picture.unwrap(), size)
                 };
-                let decodes = [Variant::Thumb, Variant::Fit, Variant::Original].map(decode);
-                for (zoom, variants) in [
-                    (ZoomMode::Fit, [Variant::Thumb, Variant::Original]),
+                let shown = |pane| DecodeSize::Shown { pane, cap: 2048 };
+                let thumb = decode(Variant::Thumb, DecodeSize::Capped(THUMB_CAP));
+                let original = decode(Variant::Original, DecodeSize::Capped(2048));
+                // As left behind by a small window, and for this one.
+                let small = decode(Variant::Fit, shown((300, 200)));
+                let fit = decode(Variant::Fit, shown((1264, 766)));
+                for (zoom, placeholders, preview) in [
+                    (ZoomMode::Fit, [&thumb, &original, &small], &fit),
                     (
                         ZoomMode::OriginalPixelsMaxWindow,
-                        [Variant::Thumb, Variant::Original],
+                        [&thumb, &original, &small],
+                        &fit,
                     ),
-                    (ZoomMode::OriginalPixels, [Variant::Thumb, Variant::Fit]),
+                    (ZoomMode::OriginalPixels, [&thumb, &fit, &small], &original),
                 ] {
-                    for placeholder in variants {
+                    for placeholder in placeholders {
                         let mut app = GuiApp::new(
                             app_state(vec![entry.clone()], 0),
                             None,
@@ -6289,13 +6356,10 @@ mod tests {
                         controlled_decode_queue(&mut app);
                         let ctx = egui::Context::default();
                         let mut time = 0.0;
-                        let mut show = |variant: Variant| {
-                            let (key, size, source_size) = decodes
-                                .iter()
-                                .find(|(key, ..)| key.variant == variant)
-                                .unwrap();
-                            let mut result = decoded(0, *size);
-                            result.picture.as_mut().unwrap().source_size = *source_size;
+                        let mut show = |(key, picture, size): &(TexKey, DecodedPicture, _)| {
+                            let mut result = decoded(0, picture.pixels.size);
+                            result.job.size = *size;
+                            result.picture.as_mut().unwrap().source_size = picture.source_size;
                             app.decoder.queue.complete(key.clone(), result);
                             time += 1.0;
                             let output = frame_output(&mut app, &ctx, true, time);
@@ -6304,25 +6368,18 @@ mod tests {
                         };
 
                         let (placeholder_id, before) = show(placeholder);
-                        let final_variant = match zoom {
-                            ZoomMode::OriginalPixels => Variant::Original,
-                            _ => Variant::Fit,
-                        };
-                        let (final_id, after) = show(final_variant);
+                        let (final_id, after) = show(preview);
 
-                        assert_ne!(placeholder_id, final_id);
-                        // Only a scaled-down JPEG may be a pixel off, spread
-                        // over two edges.
-                        let tolerance = if extension == "jpg" && width > 2048 {
-                            0.5
-                        } else {
-                            0.0
-                        };
-                        assert!(
-                            (before.min - after.min).abs().max_elem() <= tolerance
-                                && (before.max - after.max).abs().max_elem() <= tolerance,
-                            "{width}x{height} {extension}, {zoom:?} from {placeholder:?}: \
-                             {before:?} became {after:?}"
+                        // A small picture has all its pixels in either.
+                        if placeholder.1.pixels.size != preview.1.pixels.size
+                            || placeholder.0 != preview.0
+                        {
+                            assert_ne!(placeholder_id, final_id);
+                        }
+                        assert_eq!(
+                            before, after,
+                            "{width}x{height} {extension}, {zoom:?} from {:?}",
+                            placeholder.0.variant
                         );
                     }
                 }
@@ -6416,6 +6473,327 @@ mod tests {
         }
     }
 
+    const PHOTO: (u32, u32) = (6000, 4000);
+    const SMALL_WINDOW: egui::Vec2 = egui::vec2(800.0, 600.0);
+    const LARGE_WINDOW: egui::Vec2 = egui::vec2(1900.0, 1060.0);
+    /// Longer than the pane has to rest before previews are decoded again.
+    const SETTLED: f64 = 0.2;
+
+    /// The texture a decode of `source_size` gives.
+    fn decoded_for(job: DecodeJob, source_size: (u32, u32)) -> DecodeResult {
+        let (width, height) = capped_dimensions(source_size, job.size.best_edge(source_size));
+        let mut result = decoded(job.index, [width as usize, height as usize]);
+        result.job = job;
+        result.picture.as_mut().unwrap().source_size = source_size;
+        result
+    }
+
+    /// Finish all pending decodes, and return the indices in their order.
+    fn decode_pending(
+        queue: &DecodeQueue<TexKey, DecodeJob, DecodeResult>,
+        source_size: (u32, u32),
+    ) -> Vec<usize> {
+        std::iter::from_fn(|| {
+            let claim = queue.try_take()?;
+            let job = claim.job;
+            assert!(claim.finish(decoded_for(job, source_size)));
+            Some(job.index)
+        })
+        .collect()
+    }
+
+    /// An app with every wanted preview decoded for `window` at the time 0.
+    fn app_with_previews(
+        count: usize,
+        window: egui::Vec2,
+    ) -> (
+        GuiApp,
+        Arc<DecodeQueue<TexKey, DecodeJob, DecodeResult>>,
+        egui::Context,
+    ) {
+        let (mut app, queue, ctx) = many_images_app(count, 0, ViewMode::Preview);
+        window_frame(&mut app, &ctx, window, 1.0, 0.0);
+        assert_eq!(decode_pending(&queue, PHOTO).len(), count);
+        while queue.result_count() > 0 {
+            window_frame(&mut app, &ctx, window, 1.0, 0.0);
+        }
+        assert!(queue.pending().is_empty());
+        (app, queue, ctx)
+    }
+
+    fn cached_bytes(cache: &TextureCache) -> usize {
+        let sizes = cache.entries.iter();
+        sizes
+            .map(|(_, cached)| texture_byte_len(&cached.handle))
+            .sum()
+    }
+
+    #[test]
+    fn previews_are_decoded_for_the_pane_from_the_first_frame_on() {
+        let first_job = |window: egui::Vec2, pixels_per_point: f32, setup: fn(&mut GuiApp)| {
+            let (mut app, queue, ctx) = many_images_app(3, 1, ViewMode::Preview);
+            setup(&mut app);
+            window_frame(&mut app, &ctx, window, pixels_per_point, 0.0);
+            let first = queue.pending();
+            assert_eq!(first.len(), 3);
+            for time in [0.01, 0.5, 1.0] {
+                window_frame(&mut app, &ctx, window, pixels_per_point, time);
+                assert!(queue.pending() == first, "the size was right at once");
+            }
+            assert!(first.iter().all(|(_, job)| job.size == first[0].1.size));
+            match first[0].1.size {
+                DecodeSize::Shown { pane, cap } => (pane, cap),
+                size => panic!("not for a pane: {size:?}"),
+            }
+        };
+        let window = egui::vec2(1200.0, 800.0);
+
+        let ((width, height), cap) = first_job(window, 1.0, |_| {});
+        assert_eq!(cap, FIT_CAP);
+        // Without the margins and the status bar.
+        assert_eq!(width, 1200 - 16);
+        assert!((740..784).contains(&height), "{height}");
+
+        let (large, _) = first_job(window, 2.0, |_| {});
+        assert_eq!(large.0, 2 * width);
+        assert!(large.1.abs_diff(2 * height) <= 2);
+
+        let (beside_browser, _) = first_job(window, 1.0, |app| {
+            app.state.browser = Some(BrowserState {
+                listed_directory: PathBuf::new(),
+                entries: Vec::new(),
+                selected_index: 0,
+                focus: BrowserPaneFocus::Preview,
+                sort_mode: SortMode::Discovered,
+                remembered_selection: HashMap::new(),
+                scroll_to_selection: false,
+            });
+        });
+        assert!(beside_browser.0 < width - 220 && beside_browser.1 < height);
+    }
+
+    #[test]
+    fn the_first_preview_is_decoded_once() {
+        let temp = tempdir().unwrap();
+        // Shrunk, halved, rounded, exactly enough and smaller than the pane.
+        for (index, (width, height)) in [
+            (2600, 1900),
+            (1601, 1101),
+            (1777, 333),
+            (1185, 760),
+            (90, 41),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for extension in ["jpg", "png"] {
+                let path = temp.path().join(format!("{index}.{extension}"));
+                image::RgbImage::new(width, height).save(&path).unwrap();
+                let entry = media_entry(path, MediaKind::Image(ImageKind::Jpeg), 0);
+                let mut app =
+                    GuiApp::new(app_state(vec![entry], 0), None, true, false, PathBuf::new());
+                app.state.mode = ViewMode::Preview;
+                let queue = controlled_decode_queue(&mut app);
+                let ctx = egui::Context::default();
+                // A new size each second, and twice the same one.
+                for (step, height) in [600.0, 600.0, 900.0, 910.0, 1100.0, 400.0, 1100.0]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let window = egui::vec2(height * 1.5, height);
+                    let mut decodes = 0;
+                    for frame in 0..5 {
+                        let time = step as f64 + f64::from(frame) * SETTLED;
+                        window_frame(&mut app, &ctx, window, 1.0, time);
+                        if let Some(claim) = queue.try_take() {
+                            let budget = &app.decoder.memory_budget;
+                            let result =
+                                run_decode(&claim.key, &claim.job, budget, &|| false).unwrap();
+                            assert!(claim.finish(result));
+                            decodes += 1;
+                        }
+                    }
+                    assert!(queue.result_count() == 0 && queue.pending().is_empty());
+                    let allowed = match step {
+                        0 => 1..=1,
+                        2 | 4 => 0..=1,
+                        _ => 0..=0,
+                    };
+                    assert!(
+                        allowed.contains(&decodes),
+                        "{decodes} decodes of {width}x{height} {extension} in step {step}"
+                    );
+                    if width < 200 && step > 0 {
+                        assert_eq!(decodes, 0, "it has no more pixels");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_grown_pane_shows_the_old_preview_in_place_until_the_sharp_one_is_ready() {
+        for zoom in [ZoomMode::Fit, ZoomMode::OriginalPixelsMaxWindow] {
+            let (mut app, queue, ctx) = app_with_previews(4, SMALL_WINDOW);
+            app.state.zoom_mode = zoom;
+            app.set_current_index(1);
+            let output = window_frame(&mut app, &ctx, SMALL_WINDOW, 1.0, 1.0);
+            let (small, _) = drawn_picture(&output).unwrap();
+
+            let output = window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 2.0);
+            let (interim, before) = drawn_picture(&output).unwrap();
+            assert_eq!(interim, small, "no frame is left blank");
+            assert!(before.width() > SMALL_WINDOW.x);
+            assert!(queue.pending().is_empty(), "the pane may still change");
+            assert!(repaint_delay(&output) <= Duration::from_secs_f64(SETTLED));
+
+            // The frame that wakes up without any input.
+            let output = window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 2.0 + SETTLED);
+            assert_eq!(drawn_picture(&output).unwrap(), (interim, before));
+            assert!(repaint_delay(&output) > Duration::from_secs(60));
+            assert_eq!(decode_pending(&queue, PHOTO), [1, 2, 3, 0]);
+
+            let output = window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 3.0);
+            let (sharp, after) = drawn_picture(&output).unwrap();
+            assert_ne!(sharp, interim);
+            assert_eq!(after, before);
+            while queue.result_count() > 0 {
+                window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 3.0);
+            }
+            assert!(queue.pending().is_empty());
+            assert_eq!(app.previews.entries.len(), 4);
+            assert_eq!(app.previews.resident_bytes, cached_bytes(&app.previews));
+        }
+    }
+
+    #[test]
+    fn a_shrunken_pane_keeps_the_larger_previews() {
+        let (mut app, queue, ctx) = app_with_previews(4, LARGE_WINDOW);
+        let output = window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 1.0);
+        let (large, _) = drawn_picture(&output).unwrap();
+
+        // And back again.
+        for (window, time) in [(SMALL_WINDOW, 2.0), (LARGE_WINDOW, 4.0)] {
+            for time in [time, time + SETTLED, time + 1.0] {
+                let output = window_frame(&mut app, &ctx, window, 1.0, time);
+                assert_eq!(drawn_picture(&output).unwrap().0, large);
+                assert!(queue.pending().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_an_edge_decodes_only_what_has_no_preview_yet() {
+        let (mut app, queue, ctx) = app_with_previews(1, SMALL_WINDOW);
+        let (longer, _, _) = many_images_app(3, 0, ViewMode::Preview);
+        let window = |step: u32| SMALL_WINDOW + egui::Vec2::splat(20.0) * step as f32;
+        let time = |step: u32| 1.0 + f64::from(step) / 60.0;
+        for step in 1..=30 {
+            window_frame(&mut app, &ctx, window(step), 1.0, time(step));
+            assert!(queue.pending().is_empty(), "step {step}");
+        }
+
+        // A picture without a preview does not wait for the drag to end.
+        app.state.entries = longer.state.entries;
+        app.move_by(1);
+        window_frame(&mut app, &ctx, window(31), 1.0, time(31));
+        assert_eq!(decode_pending(&queue, PHOTO), [1, 2]);
+        for step in 32..=60 {
+            window_frame(&mut app, &ctx, window(step), 1.0, time(step));
+            assert!(queue.pending().is_empty(), "step {step}");
+        }
+
+        window_frame(&mut app, &ctx, window(60), 1.0, time(60) + SETTLED);
+        assert_eq!(decode_pending(&queue, PHOTO), [1, 2, 0]);
+    }
+
+    #[test]
+    fn a_decode_for_a_smaller_pane_is_shown_but_does_not_satisfy_a_larger_one() {
+        let (mut app, queue, ctx) = many_images_app(1, 0, ViewMode::Preview);
+        window_frame(&mut app, &ctx, SMALL_WINDOW, 1.0, 0.0);
+        let small = queue.try_take().unwrap();
+        let small_job = small.job;
+        window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 1.0);
+        window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 1.0 + SETTLED);
+        assert!(queue.pending().is_empty(), "never decoded twice at once");
+
+        assert!(small.finish(decoded_for(small_job, PHOTO)));
+        let output = window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 2.0);
+        let (interim, _) = drawn_picture(&output).unwrap();
+        assert_eq!(decode_pending(&queue, PHOTO), [0], "asked for at once");
+        let output = window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 3.0);
+        let (sharp, _) = drawn_picture(&output).unwrap();
+        assert_ne!(sharp, interim);
+
+        // A late result for the small pane changes nothing.
+        queue.complete(fit_key(&app, 0), decoded_for(small_job, PHOTO));
+        let output = window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 4.0);
+        assert_eq!(drawn_picture(&output).unwrap().0, sharp);
+        assert!(output.textures_delta.set.is_empty(), "nothing is uploaded");
+        assert!(queue.pending().is_empty());
+        assert_eq!(app.previews.resident_bytes, cached_bytes(&app.previews));
+    }
+
+    #[test]
+    fn a_decode_that_always_falls_short_is_not_repeated() {
+        let (mut app, queue, ctx) = many_images_app(1, 0, ViewMode::Preview);
+        let mut time = 0.0;
+        for (window, expected) in [(SMALL_WINDOW, 1), (LARGE_WINDOW, 1), (SMALL_WINDOW, 1)] {
+            let mut decodes = 0;
+            for _ in 0..20 {
+                window_frame(&mut app, &ctx, window, 1.0, time);
+                time += SETTLED;
+                if let Some(claim) = queue.try_take() {
+                    let mut result = decoded(0, [30, 20]);
+                    result.job = claim.job;
+                    result.picture.as_mut().unwrap().source_size = PHOTO;
+                    assert!(claim.finish(result));
+                    decodes += 1;
+                }
+            }
+            assert_eq!(decodes, expected);
+        }
+    }
+
+    #[test]
+    fn a_grown_pane_sharpens_only_the_shown_preview_while_vram_is_low() {
+        let (mut app, queue, ctx) = app_with_previews(4, SMALL_WINDOW);
+        app.set_vram_pressure(PressureChange {
+            pressured: true,
+            free_bytes: 0,
+        });
+        window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 1.0);
+        window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 1.0 + SETTLED);
+        assert_eq!(decode_pending(&queue, PHOTO), [0]);
+
+        window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 2.0);
+
+        assert_eq!(app.previews.entries.len(), 1);
+        assert_eq!(app.previews.resident_bytes, cached_bytes(&app.previews));
+        assert!(queue.pending().is_empty());
+    }
+
+    #[test]
+    fn a_failure_to_sharpen_a_preview_leaves_it_shown_and_is_not_repeated() {
+        let (mut app, queue, ctx) = app_with_previews(1, SMALL_WINDOW);
+        window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 1.0);
+        window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, 1.0 + SETTLED);
+        let claim = queue.try_take().unwrap();
+        let job = claim.job;
+        assert!(claim.finish(DecodeResult {
+            job,
+            picture: Err("synthetic error".to_owned()),
+            _memory_permit: None,
+        }));
+
+        for time in [2.0, 3.0] {
+            let output = window_frame(&mut app, &ctx, LARGE_WINDOW, 1.0, time);
+            assert!(drawn_picture(&output).is_some());
+            assert!(!draws_text(&output, "synthetic error"));
+            assert!(queue.pending().is_empty());
+        }
+    }
+
     #[test]
     fn panning_a_placeholder_has_the_final_limits_and_survives_the_swap() {
         let ctx = egui::Context::default();
@@ -6433,8 +6811,7 @@ mod tests {
                 variant: Variant::Thumb,
                 ..key.clone()
             },
-            thumb,
-            (1000, 800),
+            cached(thumb, (1000, 800)),
         );
         let size = egui::vec2(600.0, 400.0);
         let modifiers = egui::Modifiers::CTRL | egui::Modifiers::ALT;
@@ -6470,7 +6847,7 @@ mod tests {
         pan_frame(&mut app, &ctx, moved, none, size);
         assert_eq!(app.preview_pan.offset, egui::vec2(100.0, 30.0));
 
-        app.previews.put(key, original, (1000, 800));
+        app.previews.put(key, cached(original, (1000, 800)));
         pan_frame(&mut app, &ctx, vec![], none, size);
         assert_eq!(app.preview_pan.offset, egui::vec2(100.0, 30.0));
         assert_eq!(app.preview_pan.limit, limit);
@@ -6503,7 +6880,10 @@ mod tests {
         ] {
             let key = TexKey::for_entry(&entry, variant, 0);
             let cap = variant.decode_cap(2048);
-            let job = DecodeJob { index: 0, cap };
+            let job = DecodeJob {
+                index: 0,
+                size: DecodeSize::Capped(cap),
+            };
 
             let picture = run_decode(&key, &job, &budget, &|| false)
                 .unwrap()
@@ -6705,8 +7085,8 @@ mod tests {
             )
         };
 
-        cache.put(key("first.png"), texture("first"), (1, 1));
-        cache.put(key("second.png"), texture("second"), (1, 1));
+        cache.put(key("first.png"), cached(texture("first"), (1, 1)));
+        cache.put(key("second.png"), cached(texture("second"), (1, 1)));
 
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.resident_bytes, 16);
@@ -6734,8 +7114,11 @@ mod tests {
             )
         };
 
-        cache.put(key("first.png"), texture("capacity-first"), (1, 1));
-        cache.put(key("second.png"), texture("capacity-second"), (1, 1));
+        cache.put(key("first.png"), cached(texture("capacity-first"), (1, 1)));
+        cache.put(
+            key("second.png"),
+            cached(texture("capacity-second"), (1, 1)),
+        );
 
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.resident_bytes, 16);
@@ -6774,7 +7157,7 @@ mod tests {
         app.max_texture_side = 100;
         let queue = controlled_decode_queue(&mut app);
 
-        app.ensure_requested();
+        app.ensure_requested(&egui::Context::default());
         let claim = queue.try_take().unwrap();
         assert_eq!(claim.key.variant, Variant::Original);
         let budget = &app.decoder.memory_budget;
@@ -6824,7 +7207,7 @@ mod tests {
             modified: None,
             generation: 0,
         };
-        let wanted = vec![(key("a.png"), DecodeJob { index: 0, cap: 1 })];
+        let wanted = vec![(key("a.png"), WHOLE)];
         decoder.request(wanted.clone());
         let queue = Arc::clone(&decoder.queue);
         let old = queue.try_take().unwrap();
@@ -6856,11 +7239,11 @@ mod tests {
 
     #[test]
     fn a_decoder_panic_is_reported_as_a_failed_decode() {
-        let result = catch_decode_panic(3, || panic!("broken file")).unwrap();
+        let result = catch_decode_panic(WHOLE, || panic!("broken file")).unwrap();
 
-        assert_eq!(result.index, 3);
+        assert_eq!(result.job, WHOLE);
         assert_eq!(result.picture.unwrap_err(), "the decoder crashed");
-        assert!(catch_decode_panic(3, || None).is_none());
+        assert!(catch_decode_panic(WHOLE, || None).is_none());
     }
 
     #[test]
@@ -7198,9 +7581,22 @@ mod tests {
         Arc::clone(&app.decoder.queue)
     }
 
+    const WHOLE: DecodeJob = DecodeJob {
+        index: 0,
+        size: DecodeSize::Capped(u32::MAX),
+    };
+
+    fn cached(handle: egui::TextureHandle, source_size: (u32, u32)) -> CachedTexture {
+        CachedTexture {
+            handle,
+            source_size,
+            decoded_for: WHOLE.size,
+        }
+    }
+
     fn decoded(index: usize, size: [usize; 2]) -> DecodeResult {
         DecodeResult {
-            index,
+            job: DecodeJob { index, ..WHOLE },
             picture: Ok(DecodedPicture {
                 pixels: egui::ColorImage::new(size, egui::Color32::WHITE),
                 source_size: (size[0] as u32, size[1] as u32),
@@ -7471,7 +7867,7 @@ mod tests {
             )
         };
         for name in ["a.png", "b.png", "c.png"] {
-            cache.put(key(name), texture(name), (1, 1));
+            cache.put(key(name), cached(texture(name), (1, 1)));
         }
         cache.get(&key("a.png"));
 
@@ -7483,7 +7879,7 @@ mod tests {
 
         cache.restore_default_budget();
         for name in ["b.png", "c.png"] {
-            cache.put(key(name), texture(name), (1, 1));
+            cache.put(key(name), cached(texture(name), (1, 1)));
         }
         assert_eq!(cache.entries.len(), 3);
         assert_eq!(cache.max_bytes, 1024);
@@ -7956,7 +8352,7 @@ mod tests {
             } else {
                 // No error job is submitted before the callback is installed.
                 app.state.entries = deferred_entries;
-                app.ensure_requested();
+                app.ensure_requested(&ctx);
             }
             wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             frame_output(&mut app, &ctx, true, 5.0);
@@ -10122,8 +10518,7 @@ mod tests {
         for entry in &app.state.entries {
             app.thumbs.put(
                 TexKey::for_entry(entry, Variant::Thumb, 0),
-                texture.clone(),
-                (1, 1),
+                cached(texture.clone(), (1, 1)),
             );
         }
         fs::write(&changed, b"replacement content").unwrap();

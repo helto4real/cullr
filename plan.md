@@ -67,6 +67,11 @@ The core safety and privacy invariants are:
 : Registers filesystem watches on a dedicated thread and debounces events,
   marking folder changes so the UI can ignore irrelevant ones.
 
+`src/decode_size.rs`
+: Decides how many pixels a picture is decoded to, whether a texture has enough
+  of them, and when a pane that is being resized has settled. Pure logic: sizes
+  and time are passed in.
+
 `src/decode.rs`
 : Decodes images. JPEGs use libjpeg-turbo scaled decoding (1/2, 1/4 or 1/8)
   that still covers the aspect-preserving target; other formats use the `image`
@@ -133,8 +138,23 @@ single source image can already be hundreds of megabytes.
 
 While the wanted preview variant is decoded, the best other texture of the same
 file is drawn in its place. Every cached texture carries the picture's full
-display size, from which the size of the final texture follows, so the picture
-does not move or resize when it is replaced and panning carries on.
+display size, which alone decides where it is drawn, so the picture does not
+move or resize when its texture is replaced and panning carries on.
+
+Fit-mode previews are decoded for the preview pane: to 1.5 texture pixels for
+each screen pixel, measured from the picture fitted into the pane, and to at most
+3840 along the longest edge. A texture has enough pixels from 1.35 per screen
+pixel, or when it has all the pixels of the source. The margin lets a JPEG stay at
+the size libjpeg-turbo scaled it to and hides small changes of the pane. Work is
+requested after the pane has been laid out, so the first frame already asks for
+the right size.
+
+The cache holds one texture per file and variant, whatever its size. If the pane
+grows, textures with too few pixels are still drawn, and are decoded again once
+the pane has kept its size for 150 ms; files without a preview do not wait. A
+finished decode replaces a texture only if it is larger, and a texture remembers
+which size it was last decoded for, so the same decode is never repeated. If the
+pane shrinks, larger textures stay.
 
 The vendored `eframe` can hand the open window over between the GPU and the CPU
 (see `vendor/README.md`). Every texture moves along, so the caches are first cut
@@ -155,6 +175,12 @@ building a backlog. If decoding falls behind, overdue frames are dropped before
 conversion, except for one about every 100 ms so the picture keeps moving, and
 the decoder skips non-reference frames until playback has been on time for a
 while.
+
+Playback frames are not sized for the pane; the GPU shrinks them. Per 4K frame,
+swscale converts 8-bit H.264 at full size in 2-4 ms and 10-bit HEVC in 11-12 ms.
+Shrinking to 1.5 times the size shown in a window 1900 pixels wide, sharply enough
+not to look worse, takes 10-12 and 11-14 ms, and saves about 1.3 ms of the 2.6 ms
+upload. Shrinking to just the size shown takes 6 ms but looks soft.
 
 ## Browser state transitions
 

@@ -799,7 +799,7 @@ mod tests {
         let capped = [70, 400, 730, u32::MAX].map(DecodeSize::Capped);
         // Shrunk from the whole picture, decoded to half and to a quarter, and
         // larger lying down than standing up or the other way round.
-        let shown = [(500, 500), (260, 260), (130, 130), (500, 150), (100, 400)]
+        let shown = [(500, 500), (260, 260), (130, 130), (500, 150), (140, 600)]
             .map(|pane| DecodeSize::Shown { pane, cap: 3840 });
         for path in paths {
             for size in capped.into_iter().chain(shown) {
@@ -890,11 +890,11 @@ mod tests {
         let path = dir.path().join("image.jpg");
         // A pane much wider than it is high, so turning the picture matters.
         let size = DecodeSize::Shown {
-            pane: (800, 100),
+            pane: (800, 120),
             cap: 3840,
         };
         for (orientation, source_size, expected) in
-            [(1, (600, 400), (225, 150)), (6, (400, 600), (100, 150))]
+            [(1, (600, 400), (270, 180)), (6, (400, 600), (120, 180))]
         {
             write_jpeg(&path, 600, 400);
             set_exif_orientation(&path, orientation);
@@ -915,6 +915,7 @@ mod tests {
         write_jpeg(&path, 600, 400);
         let half = decode_rgba(&path, size).unwrap();
         assert_eq!(half.dimensions(), (300, 200));
+        assert!(size.is_met_by(half.dimensions(), (600, 400)));
     }
 
     /// Insert an EXIF segment that holds only an orientation tag.
