@@ -5534,6 +5534,11 @@ fn describe_cpu_reason(reason: CpuReason) -> (&'static str, &'static str) {
             "Drawn on the CPU because the GPU could not show the window.\n\
              Tries the GPU again after a while.",
         ),
+        CpuReason::InBackground => (
+            "CPU: in background",
+            "Drawn on the CPU to give the video memory back while the window is not used.\n\
+             Returns to the GPU once it is used again.",
+        ),
         CpuReason::ChosenByUser => (
             "CPU",
             "Drawn on the CPU, without video memory, as chosen on the command line.",
@@ -7614,6 +7619,47 @@ mod tests {
         frame_output(&mut app, &ctx, true, 1.0);
         app.texture_uploads_failed(Instant::now());
         assert!(app.vram_failed.contains_key(&key));
+    }
+
+    #[test]
+    fn a_paused_video_survives_a_stay_in_the_background() {
+        let mut app = refinable_app(&["a.mp4"], 0);
+        app.draw_control = Some(DrawController::blind(Decision::Cpu(
+            CpuReason::InBackground,
+        )));
+        app.active_video = Some(ActiveVideo {
+            handle: video::PlaybackHandle::test_handle(PathBuf::from("a.mp4"), false),
+            texture: None,
+            position: Duration::from_secs(5),
+            duration: None,
+            ended: false,
+        });
+        let is_paused = |app: &GuiApp| app.active_video.as_ref().unwrap().handle.is_paused();
+        let ctx = egui::Context::default();
+        let picture = egui::ColorImage::new([8, 8], egui::Color32::WHITE);
+        let texture = ctx.load_texture("frame", picture, Default::default());
+        let texture_id = texture.id();
+        app.active_video.as_mut().unwrap().texture = Some(texture);
+        frame_output(&mut app, &ctx, true, 0.0);
+        assert!(!is_paused(&app));
+
+        frame_output(&mut app, &ctx, false, 1.0);
+        assert!(is_paused(&app));
+        app.choose_draw_device(&ctx, &mut eframe::Frame::_new_kittest());
+        assert!(app.draw_change_started.is_some(), "the change is requested");
+        app.finish_draw_device_change(&draw_device_change(DrawDevice::Cpu, None));
+        app.cpu_reason = Some(CpuReason::InBackground);
+        let output = frame_output(&mut app, &ctx, false, 40.0);
+        assert!(draws_text(&output, "CPU: in background"));
+
+        app.finish_draw_device_change(&draw_device_change(DrawDevice::Gpu, None));
+        frame_output(&mut app, &ctx, true, 41.0);
+        assert!(is_paused(&app), "as after any loss of the focus");
+        let active = app.active_video.as_ref().unwrap();
+        assert_eq!(active.position, Duration::from_secs(5));
+        assert_eq!(active.texture.as_ref().unwrap().id(), texture_id);
+        app.toggle_current_video_playback();
+        assert!(!is_paused(&app));
     }
 
     #[test]

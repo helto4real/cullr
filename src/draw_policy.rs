@@ -4,6 +4,9 @@
 //! for as long as it answers. cullr then draws on the CPU, which gives its VRAM
 //! back and keeps frames short, and returns once the GPU has been free a while.
 //!
+//! It also gives its VRAM back while nobody uses its window, since a program
+//! that is about to load an LLM may look at the free VRAM only once.
+//!
 //! This is only the decision: readings and events go in with their time, the
 //! wanted device comes out. See [`crate::draw_controller`] for what drives it.
 
@@ -41,16 +44,25 @@ const BLIND_CALM_PERIOD: Duration = Duration::from_secs(60);
 const FLAP_WINDOW: Duration = Duration::from_secs(60);
 /// The longest calm period doubling leads to.
 const MAX_CALM_PERIOD: Duration = Duration::from_secs(120);
-/// Readings further apart than this say nothing about the time between them.
+/// How long the window must be without focus before cullr gives its VRAM back,
+/// so that a look at another window does not cost a switch each way.
+const BACKGROUND_PERIOD: Duration = Duration::from_secs(30);
+/// How long the window must have focus again before cullr returns for it. Some
+/// window managers give focus to whatever the pointer passes over.
+const FOCUS_PERIOD: Duration = Duration::from_millis(300);
+/// Readings further apart than this say nothing about the load between them.
 /// They come every 500 ms and take 4 ms at worst.
 const MAX_READING_GAP: Duration = Duration::from_secs(2);
 
-/// Why the window should be drawn on the CPU: what made cullr leave the GPU.
+/// Why the window should be drawn on the CPU: what made cullr leave the GPU, or
+/// keeps it from returning when the window is used again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CpuReason {
     VideoMemoryShort,
     GpuBusy,
     GpuUnusable,
+    /// Nobody uses the window. The only reason that is cullr's own choice.
+    InBackground,
     ChosenByUser,
 }
 
@@ -132,11 +144,15 @@ pub(crate) struct DrawPolicy {
     /// The decision never changes again.
     settled: bool,
     focused: bool,
+    /// Since when `focused` has been what it is.
+    focus_changed_at: Instant,
     last_reading: Option<Instant>,
     /// On the GPU: the first of the latest unbroken run of busy readings.
     busy_since: Option<Instant>,
-    /// On the CPU: how long the GPU has looked free.
+    /// Driven out to the CPU: how long the GPU has looked free.
     calm: Option<Calm>,
+    /// When cullr last returned after it had been driven out, unless it has
+    /// left by its own choice since.
     returned_at: Option<Instant>,
     /// How often the calm period has been doubled.
     doublings: u32,
@@ -155,6 +171,7 @@ impl DrawPolicy {
             decision,
             settled: mode != RenderMode::Auto,
             focused: false,
+            focus_changed_at: now,
             last_reading: None,
             busy_since: None,
             calm: Some(Calm {
@@ -183,8 +200,16 @@ impl DrawPolicy {
         self.last_reading = Some(now);
         match self.decision {
             Decision::Gpu => self.observe_on_gpu(reading, follows_last, now),
+            Decision::Cpu(CpuReason::InBackground) => self.observe_in_background(reading, now),
             Decision::Cpu(_) => self.observe_on_cpu(reading, follows_last, now),
         }
+    }
+
+    /// When to observe the next reading at the latest: it then ends the stay in
+    /// the background, if the window keeps the focus until then.
+    pub(crate) fn reading_due(&self) -> Option<Instant> {
+        let is_used_again = self.focused && self.decision == Decision::Cpu(CpuReason::InBackground);
+        is_used_again.then(|| self.focus_changed_at + FOCUS_PERIOD)
     }
 
     pub(crate) fn handle(&mut self, event: Event, now: Instant) {
@@ -193,19 +218,25 @@ impl DrawPolicy {
         }
         let on_gpu = self.decision == Decision::Gpu;
         match event {
-            Event::PresentFailed if on_gpu => self.leave_gpu(CpuReason::GpuUnusable, now),
+            Event::PresentFailed if on_gpu => self.stay_off_gpu(CpuReason::GpuUnusable, now),
             Event::UploadOutOfMemory if on_gpu => {
-                self.leave_gpu(CpuReason::VideoMemoryShort, now);
+                self.stay_off_gpu(CpuReason::VideoMemoryShort, now);
             }
             Event::FocusChanged(focused) => {
-                self.focused = focused;
+                if focused != self.focused {
+                    self.focused = focused;
+                    self.focus_changed_at = now;
+                }
                 self.return_if_due(now);
             }
-            Event::Switched(DrawDevice::Gpu) if on_gpu => self.returned_at = Some(now),
+            // A stay that is timed counts from when the GPU draws.
+            Event::Switched(DrawDevice::Gpu) if on_gpu => {
+                self.returned_at = self.returned_at.map(|_| now);
+            }
             // Counts as leaving right after returning.
             Event::SwitchFailed(DrawDevice::Gpu) if on_gpu => {
                 self.returned_at = Some(now);
-                self.leave_gpu(CpuReason::GpuUnusable, now);
+                self.stay_off_gpu(CpuReason::GpuUnusable, now);
             }
             // What the CPU needs to draw does not appear while cullr runs.
             Event::SwitchFailed(DrawDevice::Cpu) => {
@@ -228,12 +259,29 @@ impl DrawPolicy {
         self.busy_since = is_busy.then(|| self.busy_since.filter(|_| follows_last).unwrap_or(now));
 
         if free_vram.is_some_and(|free| free < PRESSURE_ENTER_FREE_BYTES) {
-            self.leave_gpu(CpuReason::VideoMemoryShort, now);
+            self.stay_off_gpu(CpuReason::VideoMemoryShort, now);
         } else if self
             .busy_since
             .is_some_and(|since| now.saturating_duration_since(since) >= BUSY_PERIOD)
         {
-            self.leave_gpu(CpuReason::GpuBusy, now);
+            self.stay_off_gpu(CpuReason::GpuBusy, now);
+        } else if free_vram.is_some()
+            && !self.focused
+            && now.saturating_duration_since(self.focus_changed_at) >= BACKGROUND_PERIOD
+        {
+            self.rest_in_background();
+        }
+    }
+
+    /// What other programs do meanwhile matters only once the window is used
+    /// again.
+    fn observe_in_background(&mut self, reading: GpuReading, now: Instant) {
+        if self.reading_due().is_none_or(|due| now < due) {
+            return;
+        }
+        match reading.obstacle_to_return() {
+            Some(reason) => self.stay_off_gpu(reason, now),
+            None => self.return_to_gpu(),
         }
     }
 
@@ -259,13 +307,26 @@ impl DrawPolicy {
         if waited >= self.calm_period(calm.measured)
             && (!calm.measured || self.has_fresh_reading(now))
         {
-            self.decision = Decision::Gpu;
+            self.return_to_gpu();
             self.returned_at = Some(now);
-            self.busy_since = None;
         }
     }
 
-    fn leave_gpu(&mut self, reason: CpuReason, now: Instant) {
+    fn return_to_gpu(&mut self) {
+        self.decision = Decision::Gpu;
+        self.busy_since = None;
+    }
+
+    /// Give the VRAM back by choice. Nothing drove cullr out, so there is no
+    /// calm to wait for, and having to leave after this stay is no relapse.
+    fn rest_in_background(&mut self) {
+        self.decision = Decision::Cpu(CpuReason::InBackground);
+        self.calm = None;
+        self.returned_at = None;
+    }
+
+    /// Draw on the CPU until the GPU has been calm for a while.
+    fn stay_off_gpu(&mut self, reason: CpuReason, now: Instant) {
         let returned_recently = self
             .returned_at
             .is_some_and(|at| now.saturating_duration_since(at) < FLAP_WINDOW);
@@ -275,7 +336,7 @@ impl DrawPolicy {
             0
         };
         self.decision = Decision::Cpu(reason);
-        // Holds until the first reading, if there ever is one.
+        // Holds until the next reading, if there ever is one.
         self.calm = Some(Calm {
             since: now,
             measured: false,
@@ -310,6 +371,7 @@ mod tests {
     const SHORT: Decision = Decision::Cpu(CpuReason::VideoMemoryShort);
     const BUSY: Decision = Decision::Cpu(CpuReason::GpuBusy);
     const UNUSABLE: Decision = Decision::Cpu(CpuReason::GpuUnusable);
+    const BACKGROUND: Decision = Decision::Cpu(CpuReason::InBackground);
     const GPU: Decision = Decision::Gpu;
 
     /// A 24 GiB card, unless `total_vram` is changed.
@@ -422,10 +484,10 @@ mod tests {
         check(
             GPU,
             &[
-                ("a free GPU", &[Read(60.0, free())], &[]),
+                ("a free GPU", &[FOCUS, Read(60.0, free())], &[]),
                 (
                     "cullr's own worst case",
-                    &[Read(60.0, reading(enter_mib, 18))],
+                    &[FOCUS, Read(60.0, reading(enter_mib, 18))],
                     &[],
                 ),
                 (
@@ -440,7 +502,7 @@ mod tests {
                 ),
                 (
                     "a load just below full",
-                    &[Read(60.0, reading(4_000, BUSY_ENTER_PERCENT - 1))],
+                    &[FOCUS, Read(60.0, reading(4_000, BUSY_ENTER_PERCENT - 1))],
                     &[],
                 ),
                 (
@@ -617,15 +679,325 @@ mod tests {
     }
 
     #[test]
-    fn losing_the_focus_does_not_leave_the_gpu() {
+    fn gives_the_vram_back_after_half_a_minute_without_focus() {
         check(
             GPU,
-            &[(
-                "focus comes and goes",
-                &[FOCUS, Read(5.0, free()), BLUR, Read(60.0, free())],
-                &[],
-            )],
+            &[
+                ("used all the time", &[FOCUS, Read(600.0, free())], &[]),
+                (
+                    "never focused since it opened",
+                    &[Read(60.0, free())],
+                    &[(30.0, BACKGROUND)],
+                ),
+                (
+                    "just not long enough",
+                    &[Wait(29.999), Read(0.5, free())],
+                    &[],
+                ),
+                (
+                    "just long enough",
+                    &[Wait(30.0), Read(0.5, free())],
+                    &[(30.0, BACKGROUND)],
+                ),
+                (
+                    "counted from the loss of the focus, not from later reports of it",
+                    &[
+                        FOCUS,
+                        Read(45.0, free()),
+                        BLUR,
+                        Read(20.0, free()),
+                        BLUR,
+                        Read(20.0, free()),
+                    ],
+                    &[(75.0, BACKGROUND)],
+                ),
+                (
+                    "any focus starts the wait over",
+                    &[Read(29.5, free()), FOCUS, BLUR, Read(60.0, free())],
+                    &[(59.5, BACKGROUND)],
+                ),
+                (
+                    "a laptop that was suspended meanwhile",
+                    &[Read(5.0, free()), Wait(3600.0), Read(5.0, free())],
+                    &[(3605.0, BACKGROUND)],
+                ),
+                (
+                    "a load that comes and goes",
+                    &[Read(29.5, free()), Read(1.0, answering())],
+                    &[(30.0, BACKGROUND)],
+                ),
+                (
+                    "being driven out at the same moment is the better reason",
+                    &[Read(28.5, free()), Read(5.0, answering())],
+                    &[(30.0, BUSY)],
+                ),
+                (
+                    "already driven out",
+                    &[Read(2.0, reading(100, 0)), Read(600.0, free())],
+                    &[(0.0, SHORT)],
+                ),
+            ],
         );
+    }
+
+    #[test]
+    fn stays_on_the_gpu_in_the_background_without_telling_readings() {
+        check(
+            GPU,
+            &[
+                (
+                    "an integrated GPU",
+                    &[Read(600.0, integrated_gpu(1000, 0))],
+                    &[],
+                ),
+                ("the load without memory", &[Read(600.0, only_load(5))], &[]),
+                ("nothing to go by", &[Read(600.0, NOTHING)], &[]),
+                (
+                    "a driver that is quiet for a while",
+                    &[Read(29.5, free()), Read(20.0, NOTHING), Read(5.0, free())],
+                    &[(49.5, BACKGROUND)],
+                ),
+                (
+                    "events instead of readings",
+                    &[Read(29.5, free()), Wait(0.5), BLUR],
+                    &[],
+                ),
+            ],
+        );
+    }
+
+    /// Runs the cases from 40 s on, after 10 s in the background.
+    fn check_background(cases: &[Case]) {
+        for (name, steps, expected) in cases {
+            let steps = [&[Read(40.0, free())], *steps].concat();
+            let expected = [&[(30.0, BACKGROUND)], *expected].concat();
+            check(GPU, &[(name, &steps, &expected)]);
+        }
+    }
+
+    #[test]
+    fn returns_soon_after_the_window_is_used_again() {
+        let return_mib = RETURN_FREE_BYTES / MIB;
+        check_background(&[
+            ("left alone", &[Read(600.0, free())], &[]),
+            (
+                "just long enough",
+                &[FOCUS, Wait(0.3), Read(0.5, free())],
+                &[(40.3, GPU)],
+            ),
+            (
+                "just not long enough",
+                &[FOCUS, Wait(0.299), Read(0.5, free())],
+                &[],
+            ),
+            (
+                "reported with every frame",
+                &[
+                    FOCUS,
+                    Wait(0.15),
+                    FOCUS,
+                    Wait(0.15),
+                    FOCUS,
+                    Read(0.5, free()),
+                ],
+                &[(40.3, GPU)],
+            ),
+            (
+                "a pointer that passes over",
+                &[
+                    FOCUS,
+                    Wait(0.25),
+                    BLUR,
+                    Read(5.0, free()),
+                    FOCUS,
+                    Wait(0.25),
+                    BLUR,
+                    Read(60.0, free()),
+                ],
+                &[],
+            ),
+            (
+                "focus that flickers before it stays",
+                &[
+                    FOCUS,
+                    Wait(0.25),
+                    BLUR,
+                    FOCUS,
+                    Wait(0.25),
+                    Read(5.0, free()),
+                ],
+                &[(41.0, GPU)],
+            ),
+            (
+                "not upon an earlier reading",
+                &[FOCUS, Wait(1.0), FOCUS, Wait(1.0), Read(0.5, free())],
+                &[(42.0, GPU)],
+            ),
+            (
+                "a laptop that was suspended meanwhile",
+                &[Wait(3600.0), FOCUS, Wait(0.3), Read(0.5, free())],
+                &[(3640.3, GPU)],
+            ),
+            (
+                "just free enough",
+                &[
+                    FOCUS,
+                    Wait(0.3),
+                    Read(0.5, reading(return_mib, BUSY_LEAVE_PERCENT)),
+                ],
+                &[(40.3, GPU)],
+            ),
+            (
+                "nothing speaks against it when the driver goes quiet",
+                &[FOCUS, Wait(0.3), Read(0.5, NOTHING)],
+                &[(40.3, GPU)],
+            ),
+            (
+                "and leaves again after as long as before",
+                &[
+                    FOCUS,
+                    Wait(0.5),
+                    Read(5.0, free()),
+                    BLUR,
+                    Read(60.0, free()),
+                ],
+                &[(40.5, GPU), (75.5, BACKGROUND)],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_gpu_that_was_taken_meanwhile_has_to_calm_down_first() {
+        let return_mib = RETURN_FREE_BYTES / MIB;
+        check_background(&[
+            (
+                "taken while in the background",
+                &[Read(60.0, reading(100, 100))],
+                &[],
+            ),
+            (
+                "taken and free again",
+                &[
+                    Read(60.0, reading(100, 100)),
+                    Read(0.5, free()),
+                    FOCUS,
+                    Wait(0.5),
+                    Read(0.5, free()),
+                ],
+                &[(101.0, GPU)],
+            ),
+            (
+                "short of memory",
+                &[
+                    FOCUS,
+                    Wait(0.5),
+                    Read(5.0, reading(return_mib - 1, 0)),
+                    Read(20.0, free()),
+                ],
+                &[(40.5, SHORT), (55.5, GPU)],
+            ),
+            (
+                "busy",
+                &[
+                    FOCUS,
+                    Wait(0.5),
+                    Read(5.0, reading(20_000, BUSY_LEAVE_PERCENT + 1)),
+                    Read(20.0, free()),
+                ],
+                &[(40.5, BUSY), (55.5, GPU)],
+            ),
+            (
+                "the focus alone does not end that",
+                &[
+                    FOCUS,
+                    Wait(0.5),
+                    Read(0.5, answering()),
+                    BLUR,
+                    Read(5.0, free()),
+                    FOCUS,
+                    Read(20.0, free()),
+                ],
+                &[(40.5, BUSY), (51.0, GPU)],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_stay_in_the_background_is_no_relapse() {
+        let out_of_memory = Tell(Event::UploadOutOfMemory);
+        // Back on the GPU after being driven out, and soon left alone.
+        let left_alone = [
+            FOCUS,
+            Read(10.5, free()),
+            Tell(Event::Switched(DrawDevice::Gpu)),
+            BLUR,
+            Read(30.5, free()),
+            Tell(Event::Switched(DrawDevice::Cpu)),
+            FOCUS,
+            Wait(0.5),
+        ];
+        let changes_so_far = [(10.0, GPU), (40.5, BACKGROUND)];
+        let cases: &[Case] = &[
+            (
+                "driven out soon after, then twice in a row",
+                &[
+                    Read(0.5, free()),
+                    Tell(Event::Switched(DrawDevice::Gpu)),
+                    out_of_memory,
+                    Read(10.5, free()),
+                    out_of_memory,
+                    Read(30.0, free()),
+                ],
+                &[
+                    (41.5, GPU),
+                    (42.0, SHORT),
+                    (52.0, GPU),
+                    (52.5, SHORT),
+                    (72.5, GPU),
+                ],
+            ),
+            (
+                "the GPU was taken meanwhile",
+                &[Read(0.5, answering()), Read(20.0, free())],
+                &[(41.5, BUSY), (52.0, GPU)],
+            ),
+            (
+                "a return that fails is still a reason to wait longer",
+                &[
+                    Read(0.5, free()),
+                    Tell(Event::SwitchFailed(DrawDevice::Gpu)),
+                    Read(30.0, free()),
+                ],
+                &[(41.5, GPU), (42.0, UNUSABLE), (62.0, GPU)],
+            ),
+        ];
+        for (name, steps, expected) in cases {
+            let steps = [&left_alone, *steps].concat();
+            let expected = [&changes_so_far, *expected].concat();
+            check(BUSY, &[(name, &steps, &expected)]);
+        }
+    }
+
+    #[test]
+    fn a_reading_is_due_only_when_a_background_window_gets_the_focus() {
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+        let mut policy = DrawPolicy::new(RenderMode::Auto, GPU, start);
+        policy.handle(Event::FocusChanged(true), start);
+        assert_eq!(policy.reading_due(), None, "on the GPU");
+
+        policy.handle(Event::FocusChanged(false), start);
+        policy.observe(free(), after(30_000));
+        assert_eq!(policy.decision(), BACKGROUND);
+        assert_eq!(policy.reading_due(), None, "in the background");
+
+        policy.handle(Event::FocusChanged(true), after(31_000));
+        policy.handle(Event::FocusChanged(true), after(31_100));
+        assert_eq!(policy.reading_due(), Some(after(31_300)));
+
+        policy.observe(answering(), after(31_300));
+        assert_eq!(policy.decision(), BUSY);
+        assert_eq!(policy.reading_due(), None, "the usual rules apply");
     }
 
     /// Leaving again within a minute of returning, over and over: the answer
@@ -864,6 +1236,14 @@ mod tests {
                 &[(0.0, SHORT), (5.0, GPU)],
             )],
         );
+        check_background(&[(
+            "nor because the window is not used",
+            &[
+                Tell(Event::SwitchFailed(DrawDevice::Cpu)),
+                Read(600.0, free()),
+            ],
+            &[(40.0, GPU)],
+        )]);
 
         let now = Instant::now();
         let mut policy = DrawPolicy::new(RenderMode::Auto, GPU, now);
@@ -882,6 +1262,8 @@ mod tests {
             Tell(Event::UploadOutOfMemory),
             Tell(Event::SwitchFailed(DrawDevice::Cpu)),
             Tell(Event::SwitchFailed(DrawDevice::Gpu)),
+            Read(300.0, free()),
+            BLUR,
             Read(300.0, free()),
         ];
         let chosen = Decision::Cpu(CpuReason::ChosenByUser);
@@ -908,5 +1290,31 @@ mod tests {
         // 60 + 230 s: the user turns to cullr during the last pause.
         steps.extend([FOCUS, Read(20.0, free())]);
         check(GPU, &[("session", &steps, &[(61.5, BUSY), (290.0, GPU)])]);
+    }
+
+    /// The same with a model that is loaded later, and that takes the VRAM
+    /// which cullr has given back.
+    #[test]
+    fn an_llm_can_start_while_cullr_is_in_the_background() {
+        let steps = [
+            FOCUS,
+            Read(60.0, free()),
+            BLUR,
+            Read(60.0, free()),
+            Read(60.0, reading(200, 100)),
+            // The user looks at cullr, and then unloads the model.
+            FOCUS,
+            Wait(0.5),
+            Read(9.5, reading(200, 0)),
+            Read(20.0, free()),
+        ];
+        check(
+            GPU,
+            &[(
+                "session",
+                &steps,
+                &[(90.0, BACKGROUND), (180.5, SHORT), (200.0, GPU)],
+            )],
+        );
     }
 }

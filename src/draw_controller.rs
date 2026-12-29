@@ -1,6 +1,6 @@
 //! Keeps [`DrawPolicy`] supplied with readings on a thread of its own, so that
 //! cullr also reacts while its window is idle or in the background, and wakes
-//! the UI only when something else should draw the window.
+//! the UI only when the decision changes.
 
 use std::{
     convert::Infallible,
@@ -15,7 +15,8 @@ use crate::{
     gpu_monitor::{self, DrmCard, ReadCard},
 };
 
-/// How often the card is read. One reading takes 0.1-0.2 ms, 4 ms at worst.
+/// How often the card is read, unless the policy needs a reading sooner. One
+/// takes 0.1-0.2 ms, 4 ms at worst.
 const READING_INTERVAL: Duration = Duration::from_millis(500);
 /// How often the policy is asked without anything to read, only to try the GPU
 /// again after a minute or more.
@@ -39,7 +40,8 @@ pub(crate) struct DrawController {
 
 struct Shared {
     state: Mutex<State>,
-    stop: Condvar,
+    /// Wakes the thread before its next reading.
+    wake: Condvar,
     repaint: Repaint,
 }
 
@@ -50,8 +52,8 @@ struct State {
 
 impl DrawController {
     /// `started_on` is what draws the window already, and `card` the card that
-    /// does so, if known. `repaint` is called on every change between GPU and
-    /// CPU, and only then.
+    /// does so, if known. `repaint` is called when the decision changes, also
+    /// if only the reason does, which the UI shows, and only then.
     pub(crate) fn start(
         mode: RenderMode,
         started_on: Decision,
@@ -84,7 +86,7 @@ impl DrawController {
                 policy,
                 stopped: false,
             }),
-            stop: Condvar::new(),
+            wake: Condvar::new(),
             repaint: Box::new(repaint),
         });
         let thread_end = (!settled)
@@ -120,7 +122,7 @@ impl DrawController {
 impl Drop for DrawController {
     fn drop(&mut self) {
         self.shared.lock().stopped = true;
-        self.shared.stop.notify_all();
+        self.shared.wake.notify_all();
         if let Some(thread_end) = &self.thread_end
             && thread_end.recv_timeout(STOP_TIMEOUT) == Err(flume::RecvTimeoutError::Timeout)
         {
@@ -141,10 +143,13 @@ impl Shared {
             let before = state.policy.decision();
             // Taken under the lock, so that the policy's time never runs back.
             change(&mut state.policy, Instant::now());
+            if state.policy.reading_due().is_some() {
+                self.wake.notify_all();
+            }
             (before, state.policy.decision())
         };
-        if before.device() != after.device() {
-            tracing::info!(?before, ?after, "the window should be drawn differently");
+        if before != after {
+            tracing::info!(?before, ?after, "decided anew what draws the window");
             // Not under the lock: the UI may be waiting for it while it holds
             // what this needs.
             (self.repaint)();
@@ -165,24 +170,40 @@ impl Shared {
                 .map_or_else(GpuReading::default, |read| read());
             tracing::trace!(?reading, "graphics card");
             self.update(|policy, now| policy.observe(reading, now));
-
-            let (state, _) = self
-                .stop
-                .wait_timeout_while(self.lock(), interval, |state| !state.stopped)
-                .unwrap_or_else(PoisonError::into_inner);
-            if state.stopped || state.policy.is_settled() {
+            if !self.wait_for_next_reading(interval) {
                 return;
             }
+        }
+    }
+
+    /// Wait for `interval`, or less if the policy needs a reading sooner.
+    /// Returns whether there is any use in another reading.
+    fn wait_for_next_reading(&self, interval: Duration) -> bool {
+        let regular = Instant::now() + interval;
+        let mut state = self.lock();
+        loop {
+            if state.stopped || state.policy.is_settled() {
+                return false;
+            }
+            let next = state
+                .policy
+                .reading_due()
+                .map_or(regular, |due| due.min(regular));
+            let wait = next.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return true;
+            }
+            (state, _) = self
+                .wake
+                .wait_timeout(state, wait)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        OnceLock, Weak,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::{OnceLock, Weak};
 
     use flume::{Receiver, Sender};
 
@@ -197,6 +218,7 @@ mod tests {
     const NEVER: Duration = Duration::from_secs(3600);
 
     const SHORT: Decision = Decision::Cpu(CpuReason::VideoMemoryShort);
+    const BACKGROUND: Decision = Decision::Cpu(CpuReason::InBackground);
 
     fn reading(free_gib: u64) -> GpuReading {
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -210,7 +232,8 @@ mod tests {
     /// A controller whose card is read by the test, one reading at a time.
     struct Fixture {
         controller: DrawController,
-        repaints: Arc<AtomicUsize>,
+        /// Filled by every repaint.
+        repaints: Receiver<()>,
         /// Announces each reading the thread is about to take. Disconnects when
         /// the thread lets go of the card.
         asked: Receiver<()>,
@@ -219,15 +242,14 @@ mod tests {
 
     impl Fixture {
         fn new(interval: Duration) -> Self {
-            let repaints = Arc::new(AtomicUsize::new(0));
+            let (repaint, repaints) = flume::unbounded();
             let (ask, asked) = flume::unbounded();
             let (readings, next) = flume::unbounded::<GpuReading>();
-            let count = Arc::clone(&repaints);
             let controller = DrawController::start_with(
                 RenderMode::Auto,
                 Decision::Gpu,
                 move || {
-                    count.fetch_add(1, Ordering::SeqCst);
+                    let _ = repaint.send(());
                 },
                 interval,
                 move || {
@@ -259,13 +281,30 @@ mod tests {
             self.wait_until_asked();
         }
 
+        /// As if the window had been open for this long, without ever getting
+        /// the focus. Not while the thread works on a reading.
+        fn backdate(&self, open: Duration) {
+            let opened = Instant::now().checked_sub(open).unwrap();
+            self.controller.shared.lock().policy =
+                DrawPolicy::new(RenderMode::Auto, Decision::Gpu, opened);
+        }
+
+        /// Hand over a reading that is to change the decision, and wait until
+        /// the UI is told. For when the thread asks for no other soon.
+        fn feed_until_repaint(&self, reading: GpuReading) {
+            self.readings.send(reading).unwrap();
+            self.repaints
+                .recv_timeout(PATIENCE)
+                .expect("the UI is woken");
+        }
+
         fn repaints(&self) -> usize {
-            self.repaints.load(Ordering::SeqCst)
+            self.repaints.len()
         }
     }
 
     #[test]
-    fn only_a_change_of_device_repaints() {
+    fn only_a_new_decision_repaints() {
         let fixture = Fixture::new(Duration::ZERO);
         fixture.wait_until_asked();
         for _ in 0..5 {
@@ -286,6 +325,39 @@ mod tests {
         fixture.feed(reading(20));
         assert_eq!(fixture.controller.decision(), SHORT);
         assert_eq!(fixture.repaints(), 1);
+    }
+
+    /// Neither a frame nor an event reports anything here.
+    #[test]
+    fn a_window_that_is_left_alone_wakes_the_ui_to_give_its_vram_back() {
+        let fixture = Fixture::new(Duration::ZERO);
+        fixture.wait_until_asked();
+        fixture.feed(reading(20));
+        assert_eq!(fixture.controller.decision(), Decision::Gpu);
+        assert_eq!(fixture.repaints(), 0);
+
+        fixture.backdate(Duration::from_secs(30));
+        fixture.feed_until_repaint(reading(20));
+
+        assert_eq!(fixture.controller.decision(), BACKGROUND);
+    }
+
+    #[test]
+    fn focus_after_a_stay_in_the_background_does_not_wait_for_the_interval() {
+        for (free_gib, expected) in [(20, Decision::Gpu), (0, SHORT)] {
+            let fixture = Fixture::new(NEVER);
+            fixture.wait_until_asked();
+            fixture.backdate(Duration::from_secs(30));
+            fixture.feed_until_repaint(reading(20));
+            assert_eq!(fixture.controller.decision(), BACKGROUND);
+
+            fixture.controller.report(Event::FocusChanged(true));
+            fixture.wait_until_asked();
+            // The UI is also woken to show another reason to stay on the CPU.
+            fixture.feed_until_repaint(reading(free_gib));
+
+            assert_eq!(fixture.controller.decision(), expected);
+        }
     }
 
     #[test]
