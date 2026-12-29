@@ -13,7 +13,8 @@ use crate::{
 
 /// Decode a file to about `size`. `reserve` gets the most bytes this may hold at
 /// once, as soon as that is known, and returns a permit that is handed back with
-/// the picture, or `None` to give up. `None` also means it was cancelled.
+/// the picture, or `None` to give up. `None` also means it was cancelled. A video
+/// that has to be decoded another way reserves anew, after dropping the permit.
 ///
 /// Thumbnails come through here too, those for the screen as well as those
 /// decoded in the background.
@@ -22,7 +23,7 @@ pub(crate) fn decode_media<P>(
     kind: &MediaKind,
     size: DecodeSize,
     cancelled: &impl Fn() -> bool,
-    reserve: impl FnOnce(usize) -> Result<Option<P>>,
+    reserve: impl Fn(usize) -> Result<Option<P>>,
 ) -> Result<Option<(DecodedImage, P)>> {
     match kind {
         MediaKind::Image(_) => {

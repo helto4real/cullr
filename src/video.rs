@@ -1,7 +1,11 @@
 use std::{
+    cell::OnceCell,
+    ffi::{CString, c_int},
+    iter,
     num::NonZero,
+    ops::ControlFlow,
     path::{Path, PathBuf},
-    ptr::null_mut,
+    ptr::{from_ref, null_mut},
     slice,
     sync::{
         Arc, Mutex,
@@ -16,6 +20,7 @@ use eframe::egui;
 use ffmpeg::{
     ChannelLayout, Packet, Rational, codec,
     codec::packet::{Ref as _, side_data::Type as PacketSideDataType},
+    ffi::{AVCodecContext, AVFrame},
     format, frame, media,
     software::{
         resampling::context::Context as ResampleContext,
@@ -396,15 +401,16 @@ pub(crate) struct FirstFrame<P> {
     pub(crate) permit: P,
 }
 
-/// Decode the first video frame, reserving memory once the stream's size is
+/// Decode the first video frame, reserving memory once the picture's size is
 /// known rather than before the file is opened. `reserve` receives the peak
 /// bytes the decode may hold and returns a permit that is handed back with
-/// the frame, or `None` if cancelled while waiting.
+/// the frame, or `None` if cancelled while waiting. It is called again, after
+/// the first permit is dropped, if the decode has to start over.
 pub(crate) fn decode_first_frame_rgba_reserving<P>(
     path: &Path,
     size: DecodeSize,
     cancelled: &impl Fn() -> bool,
-    reserve: impl FnOnce(usize) -> Result<Option<P>>,
+    reserve: impl Fn(usize) -> Result<Option<P>>,
 ) -> Result<Option<FirstFrame<P>>> {
     if cancelled() {
         return Ok(None);
@@ -413,11 +419,35 @@ pub(crate) fn decode_first_frame_rgba_reserving<P>(
     if cancelled() {
         return Ok(None);
     }
-    let mut input =
-        format::input(path).with_context(|| format!("failed to open video {}", path.display()))?;
+    let failed_to_open = || format!("failed to open video {}", path.display());
+    let mut input = open_container(path).with_context(failed_to_open)?;
+    if let Some(stream_index) = stream_that_analysis_decodes(&input) {
+        match decode_unanalysed(input, stream_index, size, cancelled, &reserve)? {
+            ControlFlow::Break(frame) => return Ok(frame),
+            // The analysis has to see the file from its first packet.
+            ControlFlow::Continue(()) => {
+                input = open_container(path).with_context(failed_to_open)?;
+            }
+        }
+    }
     if cancelled() {
         return Ok(None);
     }
+    analyse_streams(&mut input).with_context(failed_to_open)?;
+    if cancelled() {
+        return Ok(None);
+    }
+    decode_analysed(input, path, size, cancelled, reserve)
+}
+
+/// Decode the first frame of a file that `analyse_streams` has seen.
+fn decode_analysed<P>(
+    mut input: format::context::Input,
+    path: &Path,
+    size: DecodeSize,
+    cancelled: &impl Fn() -> bool,
+    reserve: impl FnOnce(usize) -> Result<Option<P>>,
+) -> Result<Option<FirstFrame<P>>> {
     let mut setup = open_video_setup(&mut input, size, DecodePurpose::FirstFrame)?;
     let bytes = first_frame_decode_bytes(
         native_frame_bytes(
@@ -442,7 +472,7 @@ pub(crate) fn decode_first_frame_rgba_reserving<P>(
     if let Some(first) = &first
         && first_packet_stands_alone(first, next.as_ref())
     {
-        decoded = drain_keyframe(&mut setup.decoder, first);
+        decoded = drain_keyframe(&mut setup.decoder, first).filter(|frame| !frame.is_interlaced());
         if decoded.is_none() {
             // Start over as if nothing had been decoded.
             let stream = input
@@ -452,35 +482,235 @@ pub(crate) fn decode_first_frame_rgba_reserving<P>(
         }
     }
     if decoded.is_none() {
-        let rest = std::iter::from_fn(|| next_video_packet(&mut input, stream_index, cancelled));
-        for packet in first.into_iter().chain(next).chain(rest) {
-            if cancelled() {
-                return Ok(None);
-            }
-            setup.decoder.send_packet(&packet)?;
-            decoded = receive_decoded_video_frame(&mut setup)?.map(|decoded| decoded.frame);
-            if decoded.is_some() {
-                break;
-            }
-        }
+        let packets = first.into_iter().chain(next);
+        decoded = decode_in_order(
+            &mut input,
+            stream_index,
+            &mut setup.decoder,
+            packets,
+            cancelled,
+        )?;
     }
     if cancelled() {
         return Ok(None);
-    }
-    if decoded.is_none() {
-        setup.decoder.send_eof()?;
-        decoded = receive_decoded_video_frame(&mut setup)?.map(|decoded| decoded.frame);
     }
     let Some(decoded) = decoded else {
         return Err(anyhow!("no decodable video frames in {}", path.display()));
     };
 
-    let image = scale_video_frame(&mut setup, &decoded)?;
+    let image = scale_video_frame(&mut setup.scaler, setup.rotation, &decoded)?;
     Ok((!cancelled()).then_some(FirstFrame {
         image,
         source_size: display_size(&setup.decoder, setup.rotation),
         permit,
     }))
+}
+
+/// Open a file and read its header, which `format::input` follows up with
+/// `analyse_streams`.
+fn open_container(path: &Path) -> Result<format::context::Input> {
+    let path = path.to_str().context("the path is not valid UTF-8")?;
+    let path = CString::new(path)?;
+    let mut context = null_mut();
+    // SAFETY: the path ends with a zero, and the null pointers ask FFmpeg to
+    // allocate the context, to detect the format and to use no options.
+    let status = unsafe {
+        ffmpeg::ffi::avformat_open_input(&mut context, path.as_ptr(), null_mut(), null_mut())
+    };
+    if status < 0 {
+        return Err(ffmpeg::Error::from(status).into());
+    }
+    // SAFETY: the context is open, and nothing else owns it.
+    Ok(unsafe { format::context::Input::wrap(context) })
+}
+
+/// Let FFmpeg read packets, and decode them where that takes it, until it knows
+/// the streams. The packets are kept for whoever reads the file next.
+fn analyse_streams(input: &mut format::context::Input) -> Result<()> {
+    // SAFETY: the context is open, and the null pointer means no options.
+    let status = unsafe { ffmpeg::ffi::avformat_find_stream_info(input.as_mut_ptr(), null_mut()) };
+    if status < 0 {
+        return Err(ffmpeg::Error::from(status).into());
+    }
+    Ok(())
+}
+
+/// The video stream of a file that `analyse_streams` would decode at least one
+/// whole frame of, if its result can be had without. For other codecs FFmpeg
+/// reads the pixel format from a frame's header, which takes no time.
+///
+/// Choosing between several video streams, cover pictures included, takes the
+/// analysis, as does a file whose streams turn up along the way.
+fn stream_that_analysis_decodes(input: &format::context::Input) -> Option<usize> {
+    // SAFETY: the context is open for as long as `input` is borrowed.
+    let flags = unsafe { (*input.as_ptr()).ctx_flags };
+    if flags & ffmpeg::ffi::AVFMTCTX_NOHEADER != 0 {
+        return None;
+    }
+    let mut videos = input
+        .streams()
+        .filter(|stream| stream.parameters().medium() == media::Type::Video);
+    let video = videos.next()?;
+    let is_only_one = videos.next().is_none();
+    let is_decoded = matches!(video.parameters().id(), codec::Id::H264 | codec::Id::VP9);
+    (is_only_one && is_decoded).then(|| video.index())
+}
+
+/// Decode the first frame of a file that `analyse_streams` has not seen. What it
+/// would find out is known from the frame itself once that is decoded, and just
+/// before memory is allocated for it. `Continue` means that this file does need
+/// the analysis.
+fn decode_unanalysed<P>(
+    mut input: format::context::Input,
+    stream_index: usize,
+    size: DecodeSize,
+    cancelled: &impl Fn() -> bool,
+    reserve: &impl Fn(usize) -> Result<Option<P>>,
+) -> Result<ControlFlow<Option<FirstFrame<P>>>> {
+    let needs_analysis = Ok(ControlFlow::Continue(()));
+    let first = next_video_packet(&mut input, stream_index, cancelled);
+    let next = next_video_packet(&mut input, stream_index, cancelled);
+    if cancelled() {
+        return Ok(ControlFlow::Break(None));
+    }
+    let Some(first) = first.filter(|first| first_packet_stands_alone(first, next.as_ref())) else {
+        return needs_analysis;
+    };
+    let Some(stream) = input.stream(stream_index) else {
+        return needs_analysis;
+    };
+    let rotation = stream_rotation(&stream);
+    let Ok(mut decoder) = open_video_decoder(&stream, DecodePurpose::FirstFrame) else {
+        return needs_analysis;
+    };
+
+    let reserved = OnceCell::new();
+    let may_allocate = |context: &AVCodecContext, frame: &AVFrame| {
+        let (width, height) = scaled_size(
+            (context.width as u32, context.height as u32),
+            context.sample_aspect_ratio.into(),
+            rotation,
+            size,
+        );
+        // The frame may be larger than what is shown of it.
+        let native = native_frame_bytes(
+            context.pix_fmt.into(),
+            frame.width as u32,
+            frame.height as u32,
+        );
+        let bytes = first_frame_decode_bytes(native, width, height);
+        let (limit, permit) = reserved.get_or_init(|| (bytes, reserve(bytes)));
+        bytes <= *limit && matches!(permit, Ok(Some(_)))
+    };
+    let mut decoded = with_allocation_check(&mut decoder, &may_allocate, |decoder| {
+        drain_keyframe(decoder, &first)
+    });
+    if decoded.as_ref().is_some_and(|frame| frame.is_interlaced()) {
+        // The next packet may complete the frame.
+        let Ok(new) = open_video_decoder(&stream, DecodePurpose::FirstFrame) else {
+            return needs_analysis;
+        };
+        decoder = new;
+        let packets = iter::once(first).chain(next);
+        decoded = with_allocation_check(&mut decoder, &may_allocate, |decoder| {
+            decode_in_order(&mut input, stream_index, decoder, packets, cancelled)
+        })
+        .unwrap_or_default();
+    }
+    if cancelled() {
+        return Ok(ControlFlow::Break(None));
+    }
+    let Some((_, permit)) = reserved.into_inner() else {
+        return needs_analysis;
+    };
+    let Some(permit) = permit? else {
+        return Ok(ControlFlow::Break(None));
+    };
+    let Some(decoded) = decoded else {
+        return needs_analysis;
+    };
+
+    let image = rgba_scaler(&decoder, rotation, size)
+        .and_then(|mut scaler| scale_video_frame(&mut scaler, rotation, &decoded));
+    let Ok(image) = image else {
+        return needs_analysis;
+    };
+    Ok(ControlFlow::Break((!cancelled()).then_some(FirstFrame {
+        image,
+        source_size: display_size(&decoder, rotation),
+        permit,
+    })))
+}
+
+/// Run `decode`, and let `may_allocate` refuse the memory for each picture. The
+/// frame passed to it has a size but no data yet.
+fn with_allocation_check<T>(
+    decoder: &mut codec::decoder::Video,
+    may_allocate: &dyn Fn(&AVCodecContext, &AVFrame) -> bool,
+    decode: impl FnOnce(&mut codec::decoder::Video) -> T,
+) -> T {
+    unsafe extern "C" fn get_buffer(
+        context: *mut AVCodecContext,
+        frame: *mut AVFrame,
+        flags: c_int,
+    ) -> c_int {
+        // SAFETY: FFmpeg passes a valid context and frame, and `opaque` points
+        // to the reference below for as long as this function is installed.
+        unsafe {
+            let may_allocate = *(*context)
+                .opaque
+                .cast::<&dyn Fn(&AVCodecContext, &AVFrame) -> bool>();
+            if may_allocate(&*context, &*frame) {
+                ffmpeg::ffi::avcodec_default_get_buffer2(context, frame, flags)
+            } else {
+                ffmpeg::Error::Exit.into()
+            }
+        }
+    }
+
+    // SAFETY: both fields are the caller's to set at any time. First-frame
+    // decoders have one thread, so FFmpeg calls the function from within
+    // `decode` only, where `may_allocate` is alive.
+    unsafe {
+        let context = decoder.as_mut_ptr();
+        (*context).opaque = from_ref(&may_allocate).cast_mut().cast();
+        (*context).get_buffer2 = Some(get_buffer);
+    }
+    let result = decode(decoder);
+    // SAFETY: as above. These are the values of a new context.
+    unsafe {
+        let context = decoder.as_mut_ptr();
+        (*context).opaque = null_mut();
+        (*context).get_buffer2 = Some(ffmpeg::ffi::avcodec_default_get_buffer2);
+    }
+    result
+}
+
+/// Decode packets, those already read first, until a frame comes out. `None` if
+/// there is none, or when cancelled.
+fn decode_in_order(
+    input: &mut format::context::Input,
+    stream_index: usize,
+    decoder: &mut codec::decoder::Video,
+    already_read: impl Iterator<Item = Packet>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<frame::Video>> {
+    let rest = iter::from_fn(|| next_video_packet(input, stream_index, cancelled));
+    for packet in already_read.chain(rest) {
+        if cancelled() {
+            return Ok(None);
+        }
+        decoder.send_packet(&packet)?;
+        let decoded = receive_video_frame(decoder)?;
+        if decoded.is_some() {
+            return Ok(decoded);
+        }
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    decoder.send_eof()?;
+    receive_video_frame(decoder)
 }
 
 /// The next packet of the video stream. `None` at the end of the file or when
@@ -519,29 +749,45 @@ fn first_packet_stands_alone(first: &Packet, next: Option<&Packet>) -> bool {
 
 /// Decode a video's first keyframe without waiting for the packets that the
 /// decoder wants before it is sure of the display order. `None` if it takes
-/// more than this packet, including for interlaced frames: their second field
-/// may be in the next packet, and FFmpeg fills in for a missing one.
+/// more than this packet. So may an interlaced frame: its second field can be in
+/// the next packet, and FFmpeg fills in for a missing one.
 fn drain_keyframe(decoder: &mut codec::decoder::Video, packet: &Packet) -> Option<frame::Video> {
     let mut frame = frame::Video::empty();
     // Errors are left to the ordinary decode, which reports them if they last.
     decoder.send_packet(packet).ok()?;
     decoder.send_eof().ok()?;
     decoder.receive_frame(&mut frame).ok()?;
-    (!frame.is_interlaced()).then_some(frame)
+    Some(frame)
 }
 
 /// Size of the video at native resolution, as displayed.
 fn display_size(decoder: &codec::decoder::Video, rotation: VideoRotation) -> (u32, u32) {
-    let (width, height) = capped_dimensions_with_aspect(
-        decoder.width(),
-        decoder.height(),
-        u32::MAX,
-        decoder.aspect_ratio(),
-    );
+    let native = (decoder.width(), decoder.height());
+    displayed_size(native, decoder.aspect_ratio(), rotation)
+}
+
+fn displayed_size(
+    (width, height): (u32, u32),
+    aspect_ratio: Rational,
+    rotation: VideoRotation,
+) -> (u32, u32) {
+    let (width, height) = capped_dimensions_with_aspect(width, height, u32::MAX, aspect_ratio);
     match rotation {
         VideoRotation::None | VideoRotation::HalfTurn => (width, height),
         VideoRotation::Clockwise90 | VideoRotation::CounterClockwise90 => (height, width),
     }
+}
+
+/// The size to scale a frame of `native` size to, before it is rotated.
+fn scaled_size(
+    native: (u32, u32),
+    aspect_ratio: Rational,
+    rotation: VideoRotation,
+    size: DecodeSize,
+) -> (u32, u32) {
+    // The longest edge is the same before and after the rotation.
+    let cap = size.best_edge(displayed_size(native, aspect_ratio, rotation));
+    capped_dimensions_with_aspect(native.0, native.1, cap, aspect_ratio)
 }
 
 pub fn spawn_playback(
@@ -861,32 +1107,7 @@ fn open_video_setup(
         .unwrap_or_else(|| Duration::from_secs_f64(1.0 / 30.0));
     let rotation = stream_rotation(&stream);
     let decoder = open_video_decoder(&stream, purpose)?;
-    // A stream cut off from its headers can lack a format, and swscale aborts
-    // the process when asked to convert from none.
-    if decoder.format() == Pixel::None {
-        return Err(anyhow!("unknown video pixel format"));
-    }
-    // The longest edge is the same before and after the rotation.
-    let (width, height) = capped_dimensions_with_aspect(
-        decoder.width(),
-        decoder.height(),
-        size.best_edge(display_size(&decoder, rotation)),
-        decoder.aspect_ratio(),
-    );
-    checked_rgba_buffer_len(width as usize, height as usize)?;
-    let scaler = ScaleContext::get(
-        decoder.format(),
-        decoder.width(),
-        decoder.height(),
-        Pixel::RGBA,
-        width,
-        height,
-        if size.is_detailed() {
-            ScaleFlags::LANCZOS
-        } else {
-            ScaleFlags::BILINEAR
-        },
-    )?;
+    let scaler = rgba_scaler(&decoder, rotation, size)?;
 
     Ok(VideoSetup {
         stream_index,
@@ -898,34 +1119,69 @@ fn open_video_setup(
     })
 }
 
+/// Scales what the decoder puts out to about `size`.
+fn rgba_scaler(
+    decoder: &codec::decoder::Video,
+    rotation: VideoRotation,
+    size: DecodeSize,
+) -> Result<ScaleContext> {
+    // A stream cut off from its headers can lack a format, and swscale aborts
+    // the process when asked to convert from none.
+    if decoder.format() == Pixel::None {
+        return Err(anyhow!("unknown video pixel format"));
+    }
+    let native = (decoder.width(), decoder.height());
+    let (width, height) = scaled_size(native, decoder.aspect_ratio(), rotation, size);
+    checked_rgba_buffer_len(width as usize, height as usize)?;
+    Ok(ScaleContext::get(
+        decoder.format(),
+        decoder.width(),
+        decoder.height(),
+        Pixel::RGBA,
+        width,
+        height,
+        if size.is_detailed() {
+            ScaleFlags::LANCZOS
+        } else {
+            ScaleFlags::BILINEAR
+        },
+    )?)
+}
+
 struct DecodedVideoFrame {
     frame: frame::Video,
     timestamp: Option<Duration>,
 }
 
 fn receive_decoded_video_frame(setup: &mut VideoSetup) -> Result<Option<DecodedVideoFrame>> {
-    let mut decoded = frame::Video::empty();
-    match setup.decoder.receive_frame(&mut decoded) {
-        Ok(()) => {
-            let timestamp = decoded
-                .timestamp()
-                .and_then(|value| timestamp_to_duration(value, setup.time_base));
-            Ok(Some(DecodedVideoFrame {
-                frame: decoded,
-                timestamp,
-            }))
-        }
+    let decoded = receive_video_frame(&mut setup.decoder)?;
+    Ok(decoded.map(|frame| DecodedVideoFrame {
+        timestamp: frame
+            .timestamp()
+            .and_then(|value| timestamp_to_duration(value, setup.time_base)),
+        frame,
+    }))
+}
+
+fn receive_video_frame(decoder: &mut codec::decoder::Video) -> Result<Option<frame::Video>> {
+    let mut frame = frame::Video::empty();
+    match decoder.receive_frame(&mut frame) {
+        Ok(()) => Ok(Some(frame)),
         Err(error) if decoder_needs_more_input(error) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
-fn scale_video_frame(setup: &mut VideoSetup, decoded: &frame::Video) -> Result<RgbaImage> {
+fn scale_video_frame(
+    scaler: &mut ScaleContext,
+    rotation: VideoRotation,
+    decoded: &frame::Video,
+) -> Result<RgbaImage> {
     let mut rgba_frame = frame::Video::empty();
-    setup.scaler.run(decoded, &mut rgba_frame)?;
+    scaler.run(decoded, &mut rgba_frame)?;
     Ok(apply_video_rotation(
         rgba_image_from_frame(&rgba_frame)?,
-        setup.rotation,
+        rotation,
     ))
 }
 
@@ -935,7 +1191,7 @@ fn scale_color_frame(setup: &mut VideoSetup, decoded: &frame::Video) -> Result<e
     if setup.rotation == VideoRotation::None && !has_alpha(decoded.format()) {
         return scale_opaque_color_frame(&mut setup.scaler, decoded);
     }
-    let image = scale_video_frame(setup, decoded)?;
+    let image = scale_video_frame(&mut setup.scaler, setup.rotation, decoded)?;
     Ok(egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
         image.as_raw(),
@@ -1344,6 +1600,8 @@ fn usable_channel_layout(layout: ChannelLayout, channels: u16) -> ChannelLayout 
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use ffmpeg::codec::packet::Mut as _;
 
     use super::*;
@@ -1363,6 +1621,14 @@ mod tests {
         path
     }
 
+    fn has_encoder(name: &str) -> bool {
+        let encoders = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .expect("FFmpeg is required for the video tests");
+        String::from_utf8_lossy(&encoders.stdout).contains(&format!(" {name} "))
+    }
+
     /// B-frames, so decode order differs from display order.
     const MPEG4_B_FRAMES: &[&str] = &["-c:v", "mpeg4", "-bf", "2"];
     const H264_B_FRAMES: &[&str] = &["-c:v", "libx264", "-bf", "3", "-pix_fmt", "yuv420p"];
@@ -1370,13 +1636,8 @@ mod tests {
     /// The encodings with B-frames that the installed FFmpeg can make. Fedora's
     /// comes without x264.
     fn b_frame_encodings() -> Vec<(&'static str, &'static [&'static str])> {
-        let encoders = std::process::Command::new("ffmpeg")
-            .args(["-hide_banner", "-encoders"])
-            .output()
-            .expect("FFmpeg is required for the video tests");
-        let has_x264 = String::from_utf8_lossy(&encoders.stdout).contains(" libx264 ");
         let mut encodings = vec![("mpeg4.mp4", MPEG4_B_FRAMES)];
-        if has_x264 {
+        if has_encoder("libx264") {
             encodings.push(("h264.mp4", H264_B_FRAMES));
         }
         encodings
@@ -1395,7 +1656,8 @@ mod tests {
         let mut frames = Vec::new();
         let mut receive = |setup: &mut VideoSetup| {
             while let Some(frame) = receive_decoded_video_frame(setup).unwrap() {
-                let image = scale_video_frame(setup, &frame.frame).unwrap();
+                let image =
+                    scale_video_frame(&mut setup.scaler, setup.rotation, &frame.frame).unwrap();
                 frames.push((frame.timestamp, image));
             }
         };
@@ -1483,7 +1745,8 @@ mod tests {
         let first = next_video_packet(&mut input, setup.stream_index, &|| false).unwrap();
         let next = next_video_packet(&mut input, setup.stream_index, &|| false);
         let drained = first_packet_stands_alone(&first, next.as_ref())
-            && drain_keyframe(&mut setup.decoder, &first).is_some();
+            && drain_keyframe(&mut setup.decoder, &first)
+                .is_some_and(|frame| !frame.is_interlaced());
         (decode_first_frame_rgba(path, u32::MAX).unwrap(), drained)
     }
 
@@ -1532,6 +1795,233 @@ mod tests {
             let frames = decode_all(&mut setup_for(&path, DecodePurpose::FirstFrame), &path);
             assert_eq!(drained, expect_drained, "{}", path.display());
             assert!(image == frames[0].1, "{}", path.display());
+        }
+    }
+
+    const VP9: &[&str] = &["-c:v", "libvpx-vp9", "-deadline", "realtime"];
+
+    /// The codecs whose first frame FFmpeg's analysis decodes, in containers
+    /// that list their streams up front.
+    fn encodings_the_analysis_decodes() -> Vec<(&'static str, &'static [&'static str])> {
+        let mut encodings = b_frame_encodings();
+        encodings.retain(|(name, _)| name.starts_with("h264"));
+        if !encodings.is_empty() {
+            encodings.push(("h264.mkv", H264_B_FRAMES));
+        }
+        if has_encoder("libvpx-vp9") {
+            encodings.extend([("vp9.webm", VP9), ("vp9.mp4", VP9)]);
+        }
+        encodings
+    }
+
+    type Outcome = (RgbaImage, (u32, u32));
+
+    fn outcome<P>(frame: Option<FirstFrame<P>>) -> Outcome {
+        let frame = frame.expect("the decode was not cancelled");
+        (frame.image, frame.source_size)
+    }
+
+    /// The first frame and the bytes reserved for it, by way of the analysis.
+    fn analysed(path: &Path, size: DecodeSize) -> (Outcome, usize) {
+        ffmpeg::init().unwrap();
+        let reserved = Cell::new(0);
+        let mut input = open_container(path).unwrap();
+        analyse_streams(&mut input).unwrap();
+        let frame = decode_analysed(input, path, size, &|| false, |bytes| {
+            reserved.set(bytes);
+            Ok(Some(()))
+        });
+        (outcome(frame.unwrap()), reserved.get())
+    }
+
+    /// The same without the analysis, or `None` for a file that needs it.
+    fn unanalysed(path: &Path, size: DecodeSize) -> Option<(Outcome, usize)> {
+        ffmpeg::init().unwrap();
+        let reserved = Cell::new(0);
+        let input = open_container(path).unwrap();
+        let stream_index = stream_that_analysis_decodes(&input)?;
+        let frame = decode_unanalysed(input, stream_index, size, &|| false, &|bytes| {
+            reserved.set(bytes);
+            Ok(Some(()))
+        });
+        match frame.unwrap() {
+            ControlFlow::Break(frame) => Some((outcome(frame), reserved.get())),
+            ControlFlow::Continue(()) => None,
+        }
+    }
+
+    #[test]
+    fn leaving_out_the_analysis_changes_nothing_but_the_padding_reserved() {
+        let temp = tempfile::tempdir().unwrap();
+        const SOURCE: &str = "testsrc2=s=96x50:r=25:d=0.4";
+        let anamorphic = ["-vf", "setsar=2/1"];
+        let full_range = ["-vf", "scale=out_range=pc", "-color_range", "pc"];
+        let interlaced = ["-flags", "+ildct+ilme", "-bf", "0"];
+        let with_audio = ["-f", "lavfi", "-i", "sine=d=0.4"];
+        for (name, encoding) in encodings_the_analysis_decodes() {
+            let mut paths = vec![
+                test_clip(temp.path(), &format!("plain-{name}"), SOURCE, encoding),
+                test_clip(
+                    temp.path(),
+                    &format!("audio-{name}"),
+                    SOURCE,
+                    &[&with_audio[..], encoding].concat(),
+                ),
+            ];
+            for (kind, options) in [("anamorphic", &anamorphic[..]), ("full-range", &full_range)] {
+                let options = [encoding, options].concat();
+                paths.push(test_clip(
+                    temp.path(),
+                    &format!("{kind}-{name}"),
+                    SOURCE,
+                    &options,
+                ));
+            }
+            if name.starts_with("h264") {
+                let options = [encoding, &interlaced].concat();
+                paths.push(test_clip(
+                    temp.path(),
+                    &format!("interlaced-{name}"),
+                    "testsrc2=s=96x64:r=25:d=0.4",
+                    &options,
+                ));
+            }
+            for path in paths {
+                let pane = (40, 40);
+                for size in [
+                    DecodeSize::Capped(u32::MAX),
+                    DecodeSize::Capped(32),
+                    DecodeSize::Shown { pane, cap: 3840 },
+                ] {
+                    let (expected, expected_bytes) = analysed(&path, size);
+                    let (actual, bytes) = unanalysed(&path, size).expect("no analysis needed");
+                    assert!(actual == expected, "{} {size:?}", path.display());
+                    // FFmpeg pads the frame to whole blocks of 16 pixels.
+                    let padded = first_frame_decode_bytes(96 * 64 * 3 / 2, 0, 0)
+                        - first_frame_decode_bytes(96 * 50 * 3 / 2, 0, 0);
+                    assert!(
+                        (expected_bytes..=expected_bytes + padded).contains(&bytes),
+                        "{} {size:?}: {bytes} for {expected_bytes}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_needs_the_analysis_gets_it() {
+        const SOURCE: &str = "testsrc2=s=64x48:r=25:d=1";
+        let temp = tempfile::tempdir().unwrap();
+        let clip = |name: &str, encoding: &[&str]| test_clip(temp.path(), name, SOURCE, encoding);
+        for (name, encoding) in encodings_the_analysis_decodes() {
+            let whole = clip(name, encoding);
+            let whole = whole.to_str().unwrap();
+            // The larger of two streams is not the first one.
+            let second = ["-f", "lavfi", "-i", "testsrc=s=128x96:r=25:d=1"];
+            let both = ["-map", "0", "-map", "1", "-b:v:0", "20k", "-b:v:1", "2M"];
+            let two = clip(
+                &format!("two-{name}"),
+                &[&second[..], &both, encoding].concat(),
+            );
+            assert!(unanalysed(&two, DecodeSize::Capped(64)).is_none(), "{name}");
+            // Copied from the middle on, so that no keyframe comes first.
+            let split = ["-i", whole, "-map", "1", "-c", "copy", "-f", "segment"];
+            let anywhere = ["-segment_time", "0.4", "-break_non_keyframes", "1"];
+            clip(&format!("cut%d-{name}"), &[&split[..], &anywhere].concat());
+            let cut = temp.path().join(format!("cut1-{name}"));
+            assert!(unanalysed(&cut, DecodeSize::Capped(64)).is_none(), "{name}");
+
+            if name.starts_with("h264") {
+                // Any stream may turn up later in a transport stream.
+                let broadcast = clip("h264.ts", encoding);
+                assert!(unanalysed(&broadcast, DecodeSize::Capped(64)).is_none());
+                // An open GOP: the keyframe is followed by frames shown before it.
+                let open = ["-x264opts", "open-gop=1:keyint=8:scenecut=0"];
+                let split = ["-f", "segment", "-segment_time", "0.3"];
+                clip(
+                    &format!("open%d-{name}"),
+                    &[encoding, &open, &split].concat(),
+                );
+                let open = temp.path().join(format!("open1-{name}"));
+                let packets = |path| {
+                    let mut input = format::input(path).unwrap();
+                    [0, 1].map(|_| next_video_packet(&mut input, 0, &|| false).unwrap())
+                };
+                let [first, next] = packets(&open);
+                assert!(first.is_key() && next.pts() < first.pts(), "{name}");
+                assert!(
+                    unanalysed(&open, DecodeSize::Capped(64)).is_none(),
+                    "{name}"
+                );
+            }
+            if name.ends_with(".mp4") {
+                // Trimmed without encoding anew: the keyframe is kept, hidden.
+                let trim = ["-ss", "0.3", "-i", whole, "-map", "1", "-c", "copy"];
+                let trimmed = clip(&format!("trimmed-{name}"), &trim);
+                let size = DecodeSize::Capped(64);
+                assert!(unanalysed(&trimmed, size).is_none(), "{name}");
+                let image = decode_first_frame(&trimmed, size).unwrap();
+                assert!(image == analysed(&trimmed, size).0.0, "{name}");
+                assert!(
+                    image != decode_first_frame(Path::new(whole), size).unwrap(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn memory_is_reserved_once_and_a_refusal_ends_the_decode() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = "testsrc2=s=64x48:r=25:d=0.2";
+        for (name, encoding) in encodings_the_analysis_decodes() {
+            let path = test_clip(temp.path(), name, source, encoding);
+            let calls = Cell::new(0);
+            let decode = |permit: fn() -> Result<Option<()>>| {
+                calls.set(0);
+                let size = DecodeSize::Capped(64);
+                decode_first_frame_rgba_reserving(&path, size, &|| false, |_| {
+                    calls.set(calls.get() + 1);
+                    permit()
+                })
+            };
+            assert!(decode(|| Ok(Some(()))).unwrap().is_some(), "{name}");
+            assert_eq!(calls.get(), 1, "{name}");
+            assert!(decode(|| Ok(None)).unwrap().is_none(), "{name}");
+            assert_eq!(calls.get(), 1, "{name}");
+            let error = decode(|| Err(anyhow!("too large"))).err().unwrap();
+            assert_eq!(error.to_string(), "too large", "{name}");
+            assert_eq!(calls.get(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_picture_that_is_refused_memory_is_not_decoded() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = test_clip(
+            temp.path(),
+            "clip.mp4",
+            "testsrc2=s=64x48:r=25:d=0.2",
+            MPEG4_B_FRAMES,
+        );
+        let mut input = format::input(&path).unwrap();
+        let packet = next_video_packet(&mut input, 0, &|| false).unwrap();
+        for allowed in [true, false] {
+            let mut setup = setup_for(&path, DecodePurpose::FirstFrame);
+            let asked = Cell::new(0);
+            let may_allocate = |context: &AVCodecContext, frame: &AVFrame| {
+                assert_eq!((context.width, context.height), (64, 48));
+                assert!(frame.width >= 64 && frame.height >= 48);
+                assert!(frame.data[0].is_null());
+                asked.set(asked.get() + 1);
+                allowed
+            };
+            let frame = with_allocation_check(&mut setup.decoder, &may_allocate, |decoder| {
+                drain_keyframe(decoder, &packet)
+            });
+            assert_eq!(frame.is_some(), allowed);
+            assert!(asked.get() > 0);
         }
     }
 
@@ -1752,7 +2242,7 @@ mod tests {
         setup: &mut VideoSetup,
         decoded: &frame::Video,
     ) -> egui::ColorImage {
-        let image = scale_video_frame(setup, decoded).unwrap();
+        let image = scale_video_frame(&mut setup.scaler, setup.rotation, decoded).unwrap();
         egui::ColorImage::from_rgba_unmultiplied(
             [image.width() as usize, image.height() as usize],
             image.as_raw(),
@@ -1867,11 +2357,11 @@ mod tests {
             .status()
             .expect("FFmpeg is required for the video tests");
         assert!(status.success(), "FFmpeg failed to generate the test video");
-        let mut reserved = None;
+        let reserved = Cell::new(None);
 
         let image =
             decode_first_frame_rgba_reserving(&path, DecodeSize::Capped(16), &|| false, |bytes| {
-                reserved = Some(bytes);
+                reserved.set(Some(bytes));
                 Ok(Some(()))
             })
             .unwrap()
@@ -1879,7 +2369,7 @@ mod tests {
             .image;
 
         // One 64x32 yuv420p frame is 64 * 32 * 1.5 bytes.
-        assert_eq!(reserved, Some(first_frame_decode_bytes(3072, 16, 8)));
+        assert_eq!(reserved.get(), Some(first_frame_decode_bytes(3072, 16, 8)));
         assert_eq!((image.width(), image.height()), (16, 8));
         // Cancelled while waiting for memory: no frame, no error.
         let waited =
