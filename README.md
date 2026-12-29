@@ -283,9 +283,12 @@ processed without focus. Returning focus does not automatically resume video.
 Pausing a video while focused suspends preview decoding, but live library updates
 remain available. Existing textures and the paused video's frame remain visible.
 
+What is on screen is decoded first: the shown preview before its neighbours, and
+visible grid cells before the rows around them, favouring the direction you move
+or scroll in. Moving on drops queued decodes that are no longer needed.
+
 Decode results and new video frames request repaint when ready. Waiting for work
-does not continuously redraw the window; a 50 ms retry is scheduled only while a
-decode request cannot enter the full queue. Video retains only the latest pending
+does not continuously redraw the window. Video retains only the latest pending
 frame, with metadata and terminal status kept separately. Overdue frames are
 skipped before scaling and RGBA conversion, after required codec decoding.
 

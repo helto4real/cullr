@@ -2,6 +2,7 @@ pub mod browser;
 pub mod cli;
 pub mod clipboard;
 pub mod decode;
+mod decode_queue;
 pub mod delete;
 pub mod gui;
 pub mod metadata;

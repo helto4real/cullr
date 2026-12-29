@@ -72,6 +72,10 @@ The core safety and privacy invariants are:
   aspect-preserving target; other formats use the `image` crate. EXIF
   orientation is applied before upload.
 
+`src/decode_queue.rs`
+: Holds the prioritised decode jobs and their finished results between the UI
+  and the decode workers. Free of egui types.
+
 `src/video.rs`
 : Uses linked FFmpeg libraries for thumbnails and playback, applies sample
   aspect ratio and display-matrix rotation, resamples audio for Rodio, and
@@ -83,15 +87,24 @@ The core safety and privacy invariants are:
 
 ## Decode and cache model
 
-Image/video thumbnail work runs on a small worker pool. Requests and results use
-bounded channels so rapid navigation cannot create unbounded work or decoded
-RGBA buffers. Each request carries a scan generation; results from an older
-generation are discarded.
+Image/video thumbnail work runs on a small worker pool. Every frame the UI
+states all it wants decoded, most important first, and that list replaces what
+is still pending. Rapid navigation therefore leaves no obsolete work behind, and
+a free worker always takes the most important job: the shown preview, then its
+neighbours; or the visible grid cells, then the rows around them. Both favour the
+direction of movement. Decodes already running finish and are cached. A file is
+never decoded twice at once, nor again while its result waits to be uploaded.
+Workers stop taking jobs while enough results wait, which bounds decoded RGBA
+buffers, and the shown preview's result is uploaded before others.
+
+Losing focus or loading another view cancels the work: it starts a new epoch, and
+results from an older epoch are discarded.
 
 Preview and thumbnail texture caches are bounded by both entry count and
-estimated RGBA bytes. Fit-mode previews prefetch nearby entries. Original-pixel
-mode decodes only the current entry because a single source image can already be
-hundreds of megabytes.
+estimated RGBA bytes. Fit-mode previews prefetch up to eight nearby entries, as
+many as the preview cache holds beside the shown one, without wrapping around the
+ends of the list. Original-pixel mode decodes only the current entry because a
+single source image can already be hundreds of megabytes.
 
 Video playback uses a small bounded event channel. If rendering falls behind,
 superseded frames are dropped while terminal metadata, error, and ended events

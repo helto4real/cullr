@@ -15,7 +15,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -23,7 +23,6 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use eframe::egui;
-use flume::{Receiver, Sender};
 use indexmap::IndexSet;
 use lru::LruCache;
 
@@ -38,6 +37,7 @@ use crate::{
     decode::{
         decode_memory_limit, decode_rgba_capped_cancellable, estimated_color_image_decode_bytes,
     },
+    decode_queue::DecodeQueue,
     delete,
     refresh::{
         BrowserRefreshScope, MediaRefreshOutput, MediaRefreshScope, MediaStreamUpdate,
@@ -64,8 +64,9 @@ const FIT_CAP: u32 = 3840;
 const APP_IDENTITY: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
 /// Long-edge cap for grid thumbnails.
 const THUMB_CAP: u32 = 320;
-/// How many media files on each side of the current one to decode ahead in preview.
-const PREFETCH_RADIUS: usize = 4;
+/// How many media files around the current one to decode ahead in preview. The
+/// preview cache is sized for this many worst-case textures plus the shown one.
+const PREVIEW_PREFETCH: usize = 8;
 /// Resident texture budgets. Entry caps guard bookkeeping while byte caps bound
 /// the actual CPU/GPU footprint for unusually large media.
 const PREVIEW_CACHE_ENTRIES: usize = 64;
@@ -75,7 +76,6 @@ const THUMB_CACHE_BYTES: usize = 192 * 1024 * 1024;
 /// Thumbnail budget while free VRAM is low: still more than a screen of grid
 /// cells, so visible thumbnails do not thrash.
 const THUMB_CACHE_PRESSURE_BYTES: usize = 64 * 1024 * 1024;
-const DECODE_QUEUE_CAPACITY: usize = 48;
 const DECODE_RESULT_CAPACITY: usize = 32;
 /// Decoded textures handed to egui per frame. egui uploads every texture a
 /// frame creates before presenting it, so uploads are paced by bytes (a
@@ -222,21 +222,18 @@ impl TexKey {
     }
 }
 
-struct DecodeRequest {
-    key: TexKey,
+#[derive(Clone, PartialEq, Eq)]
+struct DecodeJob {
     /// Where the entry was in the view when requested; checked first when
     /// the result arrives, so matching it to the view is usually O(1).
     index: usize,
     /// Longest edge to decode at: the variant cap, bounded by the GPU's
     /// largest texture so actual-size images can always be uploaded.
     cap: u32,
-    work_epoch: u64,
 }
 
 struct DecodeResult {
-    key: TexKey,
     index: usize,
-    work_epoch: u64,
     image: std::result::Result<egui::ColorImage, String>,
     _memory_permit: Option<DecodeMemoryPermit>,
 }
@@ -330,94 +327,103 @@ impl Drop for DecodeMemoryPermit {
 
 /// A small worker pool that turns paths into oriented RGBA buffers.
 struct DecodeService {
-    job_tx: Sender<DecodeRequest>,
-    result_rx: Receiver<DecodeResult>,
-    work_epoch: Arc<AtomicU64>,
+    queue: Arc<DecodeQueue<TexKey, DecodeJob, DecodeResult>>,
+    /// The list last submitted, so a frame that wants the same work leaves
+    /// the queue alone. `None` once a result was collected or work cancelled:
+    /// the same list may then mean something new.
+    submitted: Option<Vec<(TexKey, DecodeJob)>>,
     memory_budget: Arc<DecodeMemoryBudget>,
     repaint: Arc<Mutex<video::RepaintSignal>>,
 }
 
 impl DecodeService {
     fn new(suspended: Arc<AtomicBool>) -> Self {
-        let (job_tx, job_rx) = flume::bounded::<DecodeRequest>(DECODE_QUEUE_CAPACITY);
-        let (result_tx, result_rx) = flume::bounded::<DecodeResult>(DECODE_RESULT_CAPACITY);
-        let work_epoch = Arc::new(AtomicU64::new(0));
-        let memory_budget = DecodeMemoryBudget::new(decode_memory_limit());
-        let repaint: Arc<Mutex<video::RepaintSignal>> = Arc::new(Mutex::new(Arc::new(|| {})));
-        let workers = decode_worker_count(thread::available_parallelism().ok());
-        for _ in 0..workers {
-            let job_rx = job_rx.clone();
-            let result_tx = result_tx.clone();
-            let work_epoch = work_epoch.clone();
-            let memory_budget = Arc::clone(&memory_budget);
+        let service = Self::without_workers();
+        for _ in 0..decode_worker_count(thread::available_parallelism().ok()) {
+            let queue = Arc::clone(&service.queue);
+            let memory_budget = Arc::clone(&service.memory_budget);
             let suspended = Arc::clone(&suspended);
-            let repaint = Arc::clone(&repaint);
+            let repaint = Arc::clone(&service.repaint);
             thread::spawn(move || {
-                let publish = |result| {
-                    if result_tx.send(result).is_ok() && !suspended.load(Ordering::Acquire) {
+                while let Some(claim) = queue.take() {
+                    let cancelled = || suspended.load(Ordering::Acquire) || claim.is_cancelled();
+                    if cancelled() {
+                        continue;
+                    }
+                    let Some(result) = catch_decode_panic(claim.job.index, || {
+                        run_decode(&claim.key, &claim.job, &memory_budget, &cancelled)
+                    }) else {
+                        continue;
+                    };
+                    tracing::debug!(
+                        path = %claim.key.path.display(),
+                        ok = result.image.is_ok(),
+                        "decoded"
+                    );
+                    if claim.finish(result) && !suspended.load(Ordering::Acquire) {
                         let signal = repaint
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
                         signal();
                     }
-                };
-                for job in job_rx.iter() {
-                    let cancelled = || {
-                        suspended.load(Ordering::Acquire)
-                            || job.work_epoch != work_epoch.load(Ordering::Acquire)
-                    };
-                    if cancelled() {
-                        continue;
-                    }
-                    let Some((image, memory_permit)) = run_decode(&job, &memory_budget, &cancelled)
-                    else {
-                        continue;
-                    };
-                    tracing::debug!(path = %job.key.path.display(), ok = image.is_ok(), "decoded");
-                    publish(DecodeResult {
-                        key: job.key,
-                        index: job.index,
-                        work_epoch: job.work_epoch,
-                        image,
-                        _memory_permit: memory_permit,
-                    });
                 }
             });
         }
+        service
+    }
+
+    fn without_workers() -> Self {
         Self {
-            job_tx,
-            result_rx,
-            work_epoch,
-            memory_budget,
-            repaint,
+            queue: Arc::new(DecodeQueue::new(DECODE_RESULT_CAPACITY)),
+            submitted: None,
+            memory_budget: DecodeMemoryBudget::new(decode_memory_limit()),
+            repaint: Arc::new(Mutex::new(Arc::new(|| {}))),
         }
     }
 
-    fn request(
-        &self,
-        key: TexKey,
-        index: usize,
-        max_texture_side: u32,
-    ) -> Result<(), flume::TrySendError<DecodeRequest>> {
-        let work_epoch = self.work_epoch.load(Ordering::Relaxed);
-        let cap = key.variant.cap().min(max_texture_side.max(1));
-        self.job_tx.try_send(DecodeRequest {
-            key,
-            index,
-            cap,
-            work_epoch,
-        })
+    /// Make `wanted`, most important first, the only pending work.
+    fn request(&mut self, wanted: Vec<(TexKey, DecodeJob)>) {
+        if self.submitted.as_ref() != Some(&wanted) {
+            self.queue.submit(&wanted);
+            self.submitted = Some(wanted);
+        }
     }
 
-    fn cancel_pending(&self) {
-        self.work_epoch.fetch_add(1, Ordering::AcqRel);
+    /// Collect a finished decode, `first` before any other.
+    fn next_result(&mut self, first: Option<&TexKey>) -> Option<(TexKey, DecodeResult)> {
+        let result = self.queue.next_result(|key| Some(key) == first)?;
+        self.submitted = None;
+        Some(result)
+    }
+
+    fn cancel_pending(&mut self) {
+        self.queue.cancel();
+        self.submitted = None;
         self.memory_budget.ready.notify_all();
     }
+}
 
-    fn accepts(&self, work_epoch: u64) -> bool {
-        work_epoch == self.work_epoch.load(Ordering::Relaxed)
+impl Drop for DecodeService {
+    fn drop(&mut self) {
+        self.queue.close();
+        self.memory_budget.ready.notify_all();
     }
+}
+
+/// Report a decoder that panics on a broken file as a failed decode, so the
+/// pool keeps its worker.
+fn catch_decode_panic(
+    index: usize,
+    decode: impl FnOnce() -> Option<DecodeResult>,
+) -> Option<DecodeResult> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|_| {
+        Some(DecodeResult {
+            index,
+            image: Err("the decoder crashed".to_owned()),
+            _memory_permit: None,
+        })
+    })
 }
 
 /// Decode is CPU-bound, so use every core but one, which stays free for the
@@ -439,18 +445,23 @@ fn same_file(left: &MediaEntry, right: &MediaEntry) -> bool {
 /// (or error) with the permit that stays reserved until it is uploaded.
 /// `None` means the work was cancelled.
 fn run_decode(
-    job: &DecodeRequest,
+    key: &TexKey,
+    job: &DecodeJob,
     budget: &Arc<DecodeMemoryBudget>,
     cancelled: &impl Fn() -> bool,
-) -> Option<(
-    std::result::Result<egui::ColorImage, String>,
-    Option<DecodeMemoryPermit>,
-)> {
-    let decoded = match &job.key.media_kind {
+) -> Option<DecodeResult> {
+    let failed = |error: String| {
+        Some(DecodeResult {
+            index: job.index,
+            image: Err(error),
+            _memory_permit: None,
+        })
+    };
+    let decoded = match &key.media_kind {
         MediaKind::Image(_) => {
-            let reservation = match estimated_color_image_decode_bytes(&job.key.path, job.cap) {
+            let reservation = match estimated_color_image_decode_bytes(&key.path, job.cap) {
                 Ok(reservation) => reservation,
-                Err(error) => return Some((Err(format!("{error:#}")), None)),
+                Err(error) => return failed(format!("{error:#}")),
             };
             if cancelled() {
                 return None;
@@ -458,12 +469,12 @@ fn run_decode(
             let permit = match budget.acquire_cancellable(reservation, cancelled) {
                 Ok(Some(permit)) => permit,
                 Ok(None) => return None,
-                Err(error) => return Some((Err(error.to_string()), None)),
+                Err(error) => return failed(error.to_string()),
             };
             if cancelled() {
                 return None;
             }
-            decode_rgba_capped_cancellable(&job.key.path, job.cap, cancelled)
+            decode_rgba_capped_cancellable(&key.path, job.cap, cancelled)
                 .map(|image| image.map(|image| (image, permit)))
         }
         // FFmpeg may retain a native-resolution source frame while producing
@@ -471,7 +482,7 @@ fn run_decode(
         // frames, which are known only once it is open. A stream larger than
         // the whole budget decodes alone rather than failing.
         MediaKind::Video(_) => {
-            video::decode_first_frame_rgba_reserving(&job.key.path, job.cap, cancelled, |bytes| {
+            video::decode_first_frame_rgba_reserving(&key.path, job.cap, cancelled, |bytes| {
                 Ok(budget.acquire_cancellable(bytes.clamp(1, budget.capacity), cancelled)?)
             })
         }
@@ -480,15 +491,72 @@ fn run_decode(
         return None;
     }
     match decoded {
-        Ok(Some((image, permit))) => Some((Ok(color_image_from_rgba(image)), Some(permit))),
+        Ok(Some((image, permit))) => Some(DecodeResult {
+            index: job.index,
+            image: Ok(color_image_from_rgba(image)),
+            _memory_permit: Some(permit),
+        }),
         Ok(None) => None,
-        Err(error) => Some((Err(format!("{error:#}")), None)),
+        Err(error) => failed(format!("{error:#}")),
     }
 }
 
 fn color_image_from_rgba(image: image::RgbaImage) -> egui::ColorImage {
     let size = [image.width() as usize, image.height() as usize];
     egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw())
+}
+
+/// The neighbours of entry `current` to decode ahead, most useful first: two
+/// the way the user is moving for every one the other way. At either end of
+/// the list, where navigation stops too, the remaining side gets them all.
+fn preview_neighbours(current: usize, len: usize, forward: bool) -> impl Iterator<Item = usize> {
+    let after = len.saturating_sub(current + 1);
+    let (ahead, behind) = if forward {
+        (after, current)
+    } else {
+        (current, after)
+    };
+    let entry_at = move |distance: usize, ahead: bool| {
+        if ahead == forward {
+            current + distance
+        } else {
+            current - distance
+        }
+    };
+    let mut ahead = (1..=ahead).map(move |distance| entry_at(distance, true));
+    let mut behind = (1..=behind).map(move |distance| entry_at(distance, false));
+    (0..PREVIEW_PREFETCH).map_while(move |position| {
+        if position % 3 == 2 {
+            behind.next().or_else(|| ahead.next())
+        } else {
+            ahead.next().or_else(|| behind.next())
+        }
+    })
+}
+
+/// The grid cells to decode, most useful first: the visible rows, then the
+/// rows about to scroll into view, nearest first, then those on the other
+/// side. Staying near the screen keeps the working set far below the texture
+/// cache, so visible thumbnails are never evicted: no thrash, no flicker.
+fn grid_decode_order(
+    visible: std::ops::Range<usize>,
+    cols: usize,
+    len: usize,
+    scrolling_down: bool,
+) -> impl Iterator<Item = usize> {
+    let total_rows = len.div_ceil(cols);
+    let end = visible.end.min(total_rows);
+    let start = visible.start.min(end);
+    let below = end..(end + GRID_PREFETCH_ROWS).min(total_rows);
+    let above = (start.saturating_sub(GRID_PREFETCH_ROWS)..start).rev();
+    let mut rows: Vec<usize> = (start..end).collect();
+    if scrolling_down {
+        rows.extend(below.chain(above));
+    } else {
+        rows.extend(above.chain(below));
+    }
+    rows.into_iter()
+        .flat_map(move |row| row * cols..((row + 1) * cols).min(len))
 }
 
 fn preview_decode_allowed(
@@ -536,6 +604,12 @@ impl TextureCache {
         }
     }
 
+    /// Whether `key` is cached; if so it becomes the most recently used.
+    fn touch(&mut self, key: &TexKey) -> bool {
+        self.entries.get(key).is_some()
+    }
+
+    #[cfg(test)]
     fn contains(&self, key: &TexKey) -> bool {
         self.entries.contains(key)
     }
@@ -591,10 +665,8 @@ struct GuiApp {
     /// Textures created by the last frame, with their sizes, so an upload the
     /// driver rejected while painting it can be attributed next frame.
     uploaded_last_frame: Vec<(TexKey, u64)>,
-    inflight: HashSet<TexKey>,
     failed: HashMap<TexKey, String>,
     decode_generation: u64,
-    decode_retry_pending: bool,
     locale: Option<String>,
     dry_run: bool,
     status: String,
@@ -609,6 +681,10 @@ struct GuiApp {
     pending_browser_apply: bool,
     browser_apply_deadline: Option<f64>,
     last_visible_rows: std::ops::Range<usize>,
+    /// Which way the grid scrolled and the selection moved last, so decoding
+    /// ahead favours what the user is likely to see next.
+    grid_scrolling_down: bool,
+    selection_moving_forward: bool,
     scroll_to_current: bool,
     /// The selection was not chosen by the user: the view put it there (the
     /// first entry a scan found, say). A reorder of the view then selects
@@ -894,10 +970,8 @@ impl GuiApp {
             vram_free_bytes: None,
             vram_failed: HashMap::new(),
             uploaded_last_frame: Vec::new(),
-            inflight: HashSet::new(),
             failed: HashMap::new(),
             decode_generation: 0,
-            decode_retry_pending: false,
             locale,
             dry_run,
             status,
@@ -911,6 +985,8 @@ impl GuiApp {
             pending_browser_apply: false,
             browser_apply_deadline: None,
             last_visible_rows: 0..0,
+            grid_scrolling_down: true,
+            selection_moving_forward: true,
             scroll_to_current: false,
             selection_automatic: true,
             fullscreen: false,
@@ -1370,7 +1446,7 @@ impl GuiApp {
         }) {
             self.stop_active_video();
         }
-        self.cancel_pending_decodes();
+        self.decoder.cancel_pending();
         self.deferred_preview_prefetch.clear();
         self.pending_live_navigation = None;
         self.time_sort_refinement = None;
@@ -1757,39 +1833,11 @@ impl GuiApp {
         }
     }
 
-    /// Ask the worker pool to decode `key`, the entry at `index`, unless it
-    /// is already available.
-    fn request(&mut self, key: TexKey, index: usize) {
-        let cached = match key.variant {
-            Variant::Thumb => self.thumbs.contains(&key),
-            _ => self.previews.contains(&key),
-        };
-        if cached
-            || self.inflight.contains(&key)
-            || self.failed.contains_key(&key)
-            || self.vram_failed.contains_key(&key)
-        {
-            return;
+    fn textures(&mut self, variant: Variant) -> &mut TextureCache {
+        match variant {
+            Variant::Thumb => &mut self.thumbs,
+            Variant::Fit | Variant::Original => &mut self.previews,
         }
-        match self
-            .decoder
-            .request(key.clone(), index, self.max_texture_side)
-        {
-            Ok(()) => {
-                self.inflight.insert(key);
-            }
-            Err(flume::TrySendError::Full(_)) => self.decode_retry_pending = true,
-            Err(flume::TrySendError::Disconnected(_)) => {
-                self.failed
-                    .insert(key, "decode workers unavailable".to_owned());
-            }
-        }
-    }
-
-    fn cancel_pending_decodes(&mut self) {
-        self.decoder.cancel_pending();
-        self.inflight.clear();
-        self.decode_retry_pending = false;
     }
 
     /// The user chose the current selection, so reorders keep it.
@@ -2113,73 +2161,80 @@ impl GuiApp {
     }
 
     fn ensure_requested(&mut self) {
-        self.decode_retry_pending = false;
-        if self.preview_work_is_suspended() {
-            return;
+        let wanted = self.wanted_decodes();
+        self.decoder.request(wanted);
+    }
+
+    /// Everything the current view still needs decoded, most important first.
+    fn wanted_decodes(&mut self) -> Vec<(TexKey, DecodeJob)> {
+        if self.preview_work_is_suspended()
+            || self.browser_selected_is_unsupported()
+            || self.right_pane_error.is_some()
+            || self.paused_video_preview_active()
+        {
+            return Vec::new();
         }
-        if self.browser_selected_is_unsupported() || self.right_pane_error.is_some() {
-            return;
-        }
-        let len = self.state.entries.len();
-        if len == 0 {
-            return;
-        }
-        if self.paused_video_preview_active() {
-            return;
-        }
-        match self.state.mode {
-            ViewMode::Preview => {
-                let variant = self.preview_variant();
-                let current = self.state.current_index;
-                let mut wanted = vec![current];
-                if variant != Variant::Original && !self.vram_pressure {
-                    for distance in 1..=PREFETCH_RADIUS {
-                        wanted.push((current + distance) % len);
-                        wanted.push((current + len - (distance % len)) % len);
-                    }
-                }
-                for index in wanted {
-                    let Some(entry) = self.state.entries.get(index) else {
-                        continue;
-                    };
-                    if !preview_decode_allowed(
-                        index,
-                        current,
-                        &entry.path,
-                        &self.deferred_preview_prefetch,
-                    ) {
-                        continue;
-                    }
-                    let selected_path = (index == current).then(|| entry.path.clone());
-                    let key = TexKey::for_entry(entry, variant, self.decode_generation);
-                    if let Some(path) = selected_path {
-                        self.deferred_preview_prefetch.remove(&path);
-                    }
-                    self.request(key, index);
-                }
-            }
-            ViewMode::Grid | ViewMode::DeleteQueueGrid => {
-                // Only decode thumbnails for the rows on (or near) screen. This
-                // keeps the working set far below the texture cache so visible
-                // thumbnails are never evicted — no thrash, no flicker.
-                let slots = self.grid_slots();
-                let cols = self.grid_cols.max(1);
-                let total_rows = slots.len().div_ceil(cols);
-                let start = self
-                    .last_visible_rows
-                    .start
-                    .saturating_sub(GRID_PREFETCH_ROWS);
-                let end = (self.last_visible_rows.end + GRID_PREFETCH_ROWS).min(total_rows);
-                for slot in (start * cols)..(end * cols).min(slots.len()) {
-                    if let Some(index) = slots.get(slot)
-                        && let Some(entry) = self.state.entries.get(index)
-                    {
-                        let key = TexKey::for_entry(entry, Variant::Thumb, self.decode_generation);
-                        self.request(key, index);
-                    }
-                }
+        let (variant, indices) = match self.state.mode {
+            ViewMode::Preview => (self.preview_variant(), self.wanted_previews()),
+            ViewMode::Grid | ViewMode::DeleteQueueGrid => (Variant::Thumb, self.wanted_cells()),
+        };
+        let cap = variant.cap().min(self.max_texture_side.max(1));
+        let mut wanted = Vec::with_capacity(indices.len());
+        // Least important first, so cached textures end up most recently used
+        // in order of importance: the cache then evicts what is no longer
+        // wanted first and the shown preview last.
+        for index in indices.into_iter().rev() {
+            let Some(entry) = self.state.entries.get(index) else {
+                continue;
+            };
+            let key = TexKey::for_entry(entry, variant, self.decode_generation);
+            if !self.textures(variant).touch(&key)
+                && !self.failed.contains_key(&key)
+                && !self.vram_failed.contains_key(&key)
+            {
+                wanted.push((key, DecodeJob { index, cap }));
             }
         }
+        wanted.reverse();
+        wanted
+    }
+
+    /// The shown entry, then its neighbours unless they cost too much memory.
+    fn wanted_previews(&mut self) -> Vec<usize> {
+        let current = self.state.current_index;
+        let Some(entry) = self.state.entries.get(current) else {
+            return Vec::new();
+        };
+        self.deferred_preview_prefetch.remove(&entry.path);
+        let mut wanted = vec![current];
+        if self.preview_variant() != Variant::Original && !self.vram_pressure {
+            let entries = &self.state.entries;
+            wanted.extend(
+                preview_neighbours(current, entries.len(), self.selection_moving_forward).filter(
+                    |&index| {
+                        preview_decode_allowed(
+                            index,
+                            current,
+                            &entries[index].path,
+                            &self.deferred_preview_prefetch,
+                        )
+                    },
+                ),
+            );
+        }
+        wanted
+    }
+
+    fn wanted_cells(&self) -> Vec<usize> {
+        let slots = self.grid_slots();
+        grid_decode_order(
+            self.last_visible_rows.clone(),
+            self.grid_cols.max(1),
+            slots.len(),
+            self.grid_scrolling_down,
+        )
+        .filter_map(|slot| slots.get(slot))
+        .collect()
     }
 
     /// Which entry each grid cell shows. The library grid shows every entry
@@ -2195,27 +2250,28 @@ impl GuiApp {
         let start = Instant::now();
         let mut uploaded_bytes = 0usize;
         self.uploaded_last_frame.clear();
-        for _ in 0..self.decoder.result_rx.len() {
+        let shown = (self.state.mode == ViewMode::Preview)
+            .then(|| self.state.current_entry())
+            .flatten()
+            .map(|entry| TexKey::for_entry(entry, self.preview_variant(), self.decode_generation));
+        for _ in 0..self.decoder.queue.result_count() {
             if uploaded_bytes > 0
                 && (uploaded_bytes >= UPLOAD_BYTES_PER_FRAME
                     || start.elapsed() >= UPLOAD_TIME_PER_FRAME)
             {
                 break;
             }
-            let Ok(result) = self.decoder.result_rx.try_recv() else {
+            let Some((key, result)) = self.decoder.next_result(shown.as_ref()) else {
                 break;
             };
-            if result.key.generation != self.decode_generation
-                || !self.decoder.accepts(result.work_epoch)
-            {
+            if key.generation != self.decode_generation {
                 continue;
             }
-            self.inflight.remove(&result.key);
             let shows = |entry: &MediaEntry| {
-                entry.path == result.key.path
-                    && entry.file_len == result.key.file_len
-                    && entry.modified == result.key.modified
-                    && entry.media_kind == result.key.media_kind
+                entry.path == key.path
+                    && entry.file_len == key.file_len
+                    && entry.modified == key.modified
+                    && entry.media_kind == key.media_kind
             };
             if self.preview_work_is_suspended()
                 || !(self.state.entries.get(result.index).is_some_and(shows)
@@ -2226,7 +2282,7 @@ impl GuiApp {
             // A prefetch that finished after VRAM ran low would evict the
             // shown preview from the single-entry cache; drop it instead.
             if self.vram_pressure
-                && result.key.variant != Variant::Thumb
+                && key.variant != Variant::Thumb
                 && result.index != self.state.current_index
             {
                 continue;
@@ -2240,13 +2296,13 @@ impl GuiApp {
                         && vram::upload_would_exhaust(texture_bytes, free_bytes)
                     {
                         tracing::warn!(
-                            path = %result.key.path.display(),
+                            path = %key.path.display(),
                             texture_mib = texture_bytes / (1024 * 1024),
                             free_mib = free_bytes / (1024 * 1024),
                             "not enough free VRAM to upload texture"
                         );
                         self.vram_failed.insert(
-                            result.key,
+                            key,
                             VramShortfall {
                                 needed_bytes: texture_bytes,
                                 free_bytes: Some(free_bytes),
@@ -2260,28 +2316,20 @@ impl GuiApp {
                     uploaded_bytes = uploaded_bytes
                         .saturating_add(color.pixels.len().saturating_mul(4))
                         .max(1);
-                    self.uploaded_last_frame
-                        .push((result.key.clone(), texture_bytes));
+                    self.uploaded_last_frame.push((key.clone(), texture_bytes));
                     let handle = ctx.load_texture(
-                        result.key.path.to_string_lossy(),
+                        key.path.to_string_lossy(),
                         color,
                         egui::TextureOptions::LINEAR,
                     );
-                    match result.key.variant {
-                        Variant::Thumb => {
-                            self.thumbs.put(result.key, handle);
-                        }
-                        _ => {
-                            self.previews.put(result.key, handle);
-                        }
-                    }
+                    self.textures(key.variant).put(key, handle);
                 }
                 Err(error) => {
-                    self.failed.insert(result.key, error);
+                    self.failed.insert(key, error);
                 }
             }
         }
-        if !self.preview_work_is_suspended() && !self.decoder.result_rx.is_empty() {
+        if !self.preview_work_is_suspended() && self.decoder.queue.result_count() > 0 {
             ctx.request_repaint();
         }
     }
@@ -2403,7 +2451,7 @@ impl GuiApp {
             .preview_work_suspended
             .swap(preview_work_suspended, Ordering::AcqRel);
         if preview_work_suspended && !was_preview_work_suspended {
-            self.cancel_pending_decodes();
+            self.decoder.cancel_pending();
         }
 
         let live_refresh_suspended = !self.window_focused;
@@ -2977,6 +3025,7 @@ impl GuiApp {
 
     fn finish_selection_change(&mut self, previous_index: usize) {
         if self.state.current_index != previous_index {
+            self.selection_moving_forward = self.state.current_index > previous_index;
             self.stop_active_video();
             self.autoplay_current_video_if_armed();
         }
@@ -4313,6 +4362,9 @@ impl GuiApp {
                 });
             }
         });
+        if shown.start != self.last_visible_rows.start {
+            self.grid_scrolling_down = shown.start > self.last_visible_rows.start;
+        }
         self.last_visible_rows = shown;
     }
 
@@ -4524,10 +4576,7 @@ impl GuiApp {
             "the GPU ran out of memory uploading textures"
         );
         for (key, bytes) in std::mem::take(&mut self.uploaded_last_frame) {
-            match key.variant {
-                Variant::Thumb => self.thumbs.remove(&key),
-                _ => self.previews.remove(&key),
-            }
+            self.textures(key.variant).remove(&key);
             self.vram_failed.insert(
                 key,
                 VramShortfall {
@@ -4735,9 +4784,6 @@ impl GuiApp {
         if progress_overlay_visible && focused {
             let remaining = (self.video_progress_overlay_visible_until - now).max(0.0);
             ctx.request_repaint_after(Duration::from_secs_f64(remaining));
-        }
-        if self.decode_retry_pending && !self.preview_work_is_suspended() {
-            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 }
@@ -5584,6 +5630,7 @@ mod tests {
     use crate::scanner::scan_directory;
     use crate::state::{ImageKind, MediaEntry, SortMode, VideoKind};
     use clap::Parser;
+    use flume::{Receiver, Sender};
     use std::{ffi::OsString, fs};
     use tempfile::tempdir;
 
@@ -6067,21 +6114,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wide.png");
         image::RgbImage::new(300, 200).save(&path).unwrap();
-        let decoder = DecodeService::new(Arc::new(AtomicBool::new(false)));
-        let key = TexKey {
-            path,
-            variant: Variant::Original,
-            media_kind: MediaKind::Image(ImageKind::Png),
-            file_len: 0,
-            modified: None,
-            generation: 0,
-        };
+        let entry = media_entry(path, MediaKind::Image(ImageKind::Png), 0);
+        let mut app = GuiApp::new(app_state(vec![entry], 0), None, true, false, PathBuf::new());
+        app.state.mode = ViewMode::Preview;
+        app.state.zoom_mode = ZoomMode::OriginalPixels;
+        app.max_texture_side = 100;
+        let queue = controlled_decode_queue(&mut app);
 
-        decoder.request(key, 0, 100).unwrap();
-        let result = decoder
-            .result_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
+        app.ensure_requested();
+        let claim = queue.try_take().unwrap();
+        assert_eq!(claim.key.variant, Variant::Original);
+        let budget = &app.decoder.memory_budget;
+        let result = run_decode(&claim.key, &claim.job, budget, &|| false).unwrap();
 
         assert_eq!(result.image.unwrap().size, [100, 67]);
     }
@@ -6118,12 +6162,96 @@ mod tests {
 
     #[test]
     fn cancelling_decode_work_rejects_results_from_the_previous_epoch() {
-        let decoder = DecodeService::new(Arc::new(AtomicBool::new(false)));
+        let mut decoder = DecodeService::without_workers();
+        let key = |name: &str| TexKey {
+            path: PathBuf::from(name),
+            variant: Variant::Fit,
+            media_kind: MediaKind::Image(ImageKind::Png),
+            file_len: 0,
+            modified: None,
+            generation: 0,
+        };
+        let wanted = vec![(key("a.png"), DecodeJob { index: 0, cap: 1 })];
+        decoder.request(wanted.clone());
+        let queue = Arc::clone(&decoder.queue);
+        let old = queue.try_take().unwrap();
 
-        assert!(decoder.accepts(0));
         decoder.cancel_pending();
-        assert!(!decoder.accepts(0));
-        assert!(decoder.accepts(1));
+        assert!(!old.finish(decoded(0, [1, 1])));
+        assert!(decoder.next_result(None).is_none());
+
+        // The same list counts as a new request after the cancel.
+        decoder.request(wanted);
+        assert!(queue.try_take().unwrap().finish(decoded(0, [1, 1])));
+        assert!(decoder.next_result(None).is_some());
+    }
+
+    #[test]
+    fn dropping_the_service_ends_its_workers() {
+        let service = DecodeService::new(Arc::new(AtomicBool::new(false)));
+        let queue = Arc::downgrade(&service.queue);
+
+        drop(service);
+
+        // Each worker holds the queue for as long as it runs.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queue.strong_count() > 0 {
+            assert!(Instant::now() < deadline, "a worker is still running");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_decoder_panic_is_reported_as_a_failed_decode() {
+        let result = catch_decode_panic(3, || panic!("broken file")).unwrap();
+
+        assert_eq!(result.index, 3);
+        assert_eq!(result.image.unwrap_err(), "the decoder crashed");
+        assert!(catch_decode_panic(3, || None).is_none());
+    }
+
+    #[test]
+    fn preview_neighbours_favour_the_direction_and_stop_at_the_ends() {
+        let neighbours = |current, len, forward| {
+            preview_neighbours(current, len, forward).collect::<Vec<usize>>()
+        };
+
+        assert_eq!(
+            neighbours(50, 100_000, true),
+            [51, 52, 49, 53, 54, 48, 55, 56]
+        );
+        assert_eq!(
+            neighbours(50, 100_000, false),
+            [49, 48, 51, 47, 46, 52, 45, 44]
+        );
+        // No wrapping: the side that remains gets them all.
+        assert_eq!(neighbours(0, 100, true), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(neighbours(0, 100, false), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(neighbours(99, 100, true), [98, 97, 96, 95, 94, 93, 92, 91]);
+        assert_eq!(neighbours(98, 100, true), [99, 97, 96, 95, 94, 93, 92, 91]);
+        assert_eq!(neighbours(1, 4, true), [2, 3, 0]);
+        assert!(neighbours(0, 1, true).is_empty());
+    }
+
+    #[test]
+    fn grid_cells_are_decoded_visible_first_then_in_the_scroll_direction() {
+        let order = |visible, cols, len, down| {
+            grid_decode_order(visible, cols, len, down).collect::<Vec<usize>>()
+        };
+
+        assert_eq!(
+            order(4..6, 2, 100, true),
+            [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 6, 7, 4, 5, 2, 3]
+        );
+        assert_eq!(
+            order(4..6, 2, 100, false),
+            [8, 9, 10, 11, 6, 7, 4, 5, 2, 3, 12, 13, 14, 15, 16, 17]
+        );
+        // The last row is not full, and nothing lies beyond either end.
+        assert_eq!(order(0..1, 3, 5, true), [0, 1, 2, 3, 4]);
+        // The view shrank since the visible rows were measured.
+        assert_eq!(order(7..9, 2, 4, true), [2, 3, 0, 1]);
+        assert!(order(0..0, 3, 0, true).is_empty());
     }
 
     #[test]
@@ -6408,14 +6536,209 @@ mod tests {
         assert_eq!(entry_names(&app), ["first.jpg", "second.jpg"]);
     }
 
+    /// Replace the decode workers: the test takes jobs from the returned
+    /// queue and delivers their results.
     fn controlled_decode_queue(
         app: &mut GuiApp,
-    ) -> (Receiver<DecodeRequest>, Sender<DecodeResult>) {
-        let (job_tx, job_rx) = flume::bounded(1);
-        let (result_tx, result_rx) = flume::bounded(8);
-        app.decoder.job_tx = job_tx;
-        app.decoder.result_rx = result_rx;
-        (job_rx, result_tx)
+    ) -> Arc<DecodeQueue<TexKey, DecodeJob, DecodeResult>> {
+        app.decoder = DecodeService::without_workers();
+        Arc::clone(&app.decoder.queue)
+    }
+
+    fn decoded(index: usize, size: [usize; 2]) -> DecodeResult {
+        DecodeResult {
+            index,
+            image: Ok(egui::ColorImage::new(size, egui::Color32::WHITE)),
+            _memory_permit: None,
+        }
+    }
+
+    fn pending_indices(queue: &DecodeQueue<TexKey, DecodeJob, DecodeResult>) -> Vec<usize> {
+        queue.pending().iter().map(|(_, job)| job.index).collect()
+    }
+
+    fn fit_key(app: &GuiApp, index: usize) -> TexKey {
+        TexKey::for_entry(
+            &app.state.entries[index],
+            Variant::Fit,
+            app.decode_generation,
+        )
+    }
+
+    /// An app with `count` images and no decode workers.
+    fn many_images_app(
+        count: usize,
+        current: usize,
+        mode: ViewMode,
+    ) -> (
+        GuiApp,
+        Arc<DecodeQueue<TexKey, DecodeJob, DecodeResult>>,
+        egui::Context,
+    ) {
+        let entries = (0..count)
+            .map(|index| {
+                media_entry(
+                    PathBuf::from(format!("/media/{index:03}.jpg")),
+                    MediaKind::Image(ImageKind::Jpeg),
+                    index,
+                )
+            })
+            .collect();
+        let mut app = GuiApp::new(
+            app_state(entries, current),
+            None,
+            true,
+            false,
+            PathBuf::new(),
+        );
+        app.state.mode = mode;
+        let queue = controlled_decode_queue(&mut app);
+        (app, queue, egui::Context::default())
+    }
+
+    #[test]
+    fn preview_work_follows_the_selection_and_drops_what_it_left() {
+        let (mut app, queue, ctx) = many_images_app(100, 20, ViewMode::Preview);
+        frame_output(&mut app, &ctx, true, 0.0);
+        assert_eq!(
+            pending_indices(&queue),
+            [20, 21, 22, 19, 23, 24, 18, 25, 26]
+        );
+        let started = queue.try_take().unwrap();
+        assert_eq!(started.job.index, 20, "the shown entry comes first");
+
+        app.move_by(-5);
+        frame_output(&mut app, &ctx, true, 1.0);
+        assert_eq!(
+            pending_indices(&queue),
+            [15, 14, 13, 16, 12, 11, 17, 10, 9],
+            "favours the new direction; nothing near the old selection is left"
+        );
+
+        // A decode already running is left to finish and its result cached.
+        assert!(started.finish(decoded(20, [1, 1])));
+        frame_output(&mut app, &ctx, true, 2.0);
+        assert!(app.previews.contains(&fit_key(&app, 20)));
+
+        // Work dropped before it started is requested again on return.
+        app.move_by(6);
+        frame_output(&mut app, &ctx, true, 3.0);
+        assert_eq!(
+            pending_indices(&queue),
+            [21, 22, 23, 24, 25, 19, 26, 27],
+            "everything around the selection but the cached entry"
+        );
+    }
+
+    #[test]
+    fn preview_does_not_wrap_while_a_scan_adds_entries() {
+        let (mut app, queue, ctx) = many_images_app(6, 0, ViewMode::Preview);
+        frame_output(&mut app, &ctx, true, 0.0);
+        assert_eq!(pending_indices(&queue), [0, 1, 2, 3, 4, 5]);
+
+        let (longer, _, _) = many_images_app(60, 0, ViewMode::Preview);
+        app.state.entries = longer.state.entries.clone();
+        frame_output(&mut app, &ctx, true, 1.0);
+        assert_eq!(pending_indices(&queue), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn prefetching_never_evicts_a_preview_that_is_still_wanted() {
+        let (mut app, queue, ctx) = many_images_app(100, 40, ViewMode::Preview);
+        // Room for exactly the shown texture and its neighbours.
+        app.previews = TextureCache::new(PREVIEW_CACHE_ENTRIES, (PREVIEW_PREFETCH + 1) * 4);
+        let mut time = 0.0;
+        for delta in [1; 12].into_iter().chain([-1; 12]) {
+            app.move_by(delta);
+            time += 1.0;
+            frame_output(&mut app, &ctx, true, time);
+            while let Some(claim) = queue.try_take() {
+                let index = claim.job.index;
+                assert!(claim.finish(decoded(index, [1, 1])));
+            }
+            time += 1.0;
+            frame_output(&mut app, &ctx, true, time);
+
+            assert!(
+                pending_indices(&queue).is_empty(),
+                "nothing is decoded again"
+            );
+            assert!(
+                app.previews
+                    .contains(&fit_key(&app, app.state.current_index))
+            );
+        }
+    }
+
+    #[test]
+    fn grid_requests_visible_cells_before_prefetching_in_the_scroll_direction() {
+        let (mut app, queue, ctx) = many_images_app(400, 0, ViewMode::Grid);
+        let over_grid = egui::pos2(600.0, 400.0);
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(over_grid)]);
+        let mut scroll = |delta: f32| {
+            run_frame(
+                &mut app,
+                &ctx,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, delta),
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            for _ in 0..20 {
+                run_frame(&mut app, &ctx, Vec::new());
+            }
+            let cols = app.grid_cols;
+            let rows = app.last_visible_rows.clone();
+            // The order in which rows appear among the pending cells.
+            let mut pending = pending_indices(&queue)
+                .into_iter()
+                .map(|index| index / cols)
+                .collect::<Vec<_>>();
+            assert_eq!(pending.len(), (rows.len() + 2 * GRID_PREFETCH_ROWS) * cols);
+            pending.dedup();
+            (rows, pending)
+        };
+
+        let (rows, pending) = scroll(-2400.0);
+        assert!(rows.start > GRID_PREFETCH_ROWS);
+        let below = rows.end..rows.end + GRID_PREFETCH_ROWS;
+        let above = (rows.start - GRID_PREFETCH_ROWS..rows.start).rev();
+        let expected: Vec<_> = rows.chain(below).chain(above).collect();
+        assert_eq!(pending, expected, "scrolling down");
+
+        let (rows, pending) = scroll(600.0);
+        let below = rows.end..rows.end + GRID_PREFETCH_ROWS;
+        let above = (rows.start - GRID_PREFETCH_ROWS..rows.start).rev();
+        let expected: Vec<_> = rows.chain(above).chain(below).collect();
+        assert_eq!(pending, expected, "scrolling up");
+    }
+
+    #[test]
+    fn the_shown_preview_is_uploaded_before_results_that_finished_earlier() {
+        let (mut app, queue, ctx) = many_images_app(10, 0, ViewMode::Preview);
+        // The first frame uploads egui's own font texture.
+        frame_output(&mut app, &ctx, true, 0.0);
+        // Each 2048x2048 texture is half of a frame's upload budget.
+        for index in [1, 2, 3, 0] {
+            queue.complete(fit_key(&app, index), decoded(index, [2048, 2048]));
+        }
+
+        let output = frame_output(&mut app, &ctx, true, 1.0);
+
+        assert_eq!(output.textures_delta.set.len(), 2, "within the budget");
+        let cached = |app: &GuiApp| {
+            (0..4)
+                .filter(|index| app.previews.contains(&fit_key(app, *index)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cached(&app), [0, 1]);
+        assert!(
+            !pending_indices(&queue).contains(&2),
+            "a waiting result is not requested again"
+        );
+        frame_output(&mut app, &ctx, true, 2.0);
+        assert_eq!(cached(&app), [0, 1, 2, 3]);
     }
 
     #[test]
@@ -6478,29 +6801,13 @@ mod tests {
             temp.path().to_path_buf(),
         );
         app.state.zoom_mode = ZoomMode::Fit;
-        let (jobs, results) = controlled_decode_queue(&mut app);
+        let queue = controlled_decode_queue(&mut app);
         let ctx = egui::Context::default();
-        let key_at = |app: &GuiApp, index: usize| {
-            TexKey::for_entry(
-                &app.state.entries[index],
-                Variant::Fit,
-                app.decode_generation,
-            )
-        };
-        let result = |app: &GuiApp, index: usize| DecodeResult {
-            key: key_at(app, index),
-            index,
-            work_epoch: app.decoder.work_epoch.load(Ordering::Acquire),
-            image: Ok(egui::ColorImage::new([1, 1], egui::Color32::WHITE)),
-            _memory_permit: None,
-        };
 
         // A neighbour finished before VRAM ran low and is still cached.
-        results.send(result(&app, 1)).unwrap();
+        queue.complete(fit_key(&app, 1), decoded(1, [1, 1]));
         frame_output(&mut app, &ctx, true, 0.0);
-        assert!(app.previews.contains(&key_at(&app, 1)));
-        while jobs.try_recv().is_ok() {}
-        app.inflight.clear();
+        assert!(app.previews.contains(&fit_key(&app, 1)));
 
         app.set_vram_pressure(PressureChange {
             pressured: true,
@@ -6508,15 +6815,18 @@ mod tests {
         });
         frame_output(&mut app, &ctx, true, 1.0);
 
-        let requested: Vec<_> = jobs.try_iter().map(|job| job.index).collect();
-        assert_eq!(requested, vec![2], "only the shown preview is decoded");
+        assert_eq!(
+            pending_indices(&queue),
+            [2],
+            "only the shown preview is decoded"
+        );
 
         // A late prefetch is dropped rather than evicting the shown preview.
-        results.send(result(&app, 2)).unwrap();
-        results.send(result(&app, 3)).unwrap();
+        queue.complete(fit_key(&app, 2), decoded(2, [1, 1]));
+        queue.complete(fit_key(&app, 3), decoded(3, [1, 1]));
         frame_output(&mut app, &ctx, true, 2.0);
         assert_eq!(app.previews.entries.len(), 1);
-        assert!(app.previews.contains(&key_at(&app, 2)));
+        assert!(app.previews.contains(&fit_key(&app, 2)));
 
         app.set_vram_pressure(PressureChange {
             pressured: false,
@@ -6524,12 +6834,12 @@ mod tests {
         });
         frame_output(&mut app, &ctx, true, 3.0);
         assert!(
-            jobs.try_iter().any(|job| job.index != 2),
+            pending_indices(&queue).iter().any(|index| *index != 2),
             "prefetch resumes once VRAM recovers"
         );
     }
 
-    fn vram_test_app(temp: &Path) -> (GuiApp, Receiver<DecodeRequest>, Sender<DecodeResult>) {
+    fn vram_test_app(temp: &Path) -> (GuiApp, Arc<DecodeQueue<TexKey, DecodeJob, DecodeResult>>) {
         let entries = ["a.jpg", "b.jpg"]
             .into_iter()
             .enumerate()
@@ -6539,29 +6849,15 @@ mod tests {
             .collect();
         let mut app = GuiApp::new(app_state(entries, 0), None, true, false, temp.to_path_buf());
         app.state.zoom_mode = ZoomMode::Fit;
-        let (jobs, results) = controlled_decode_queue(&mut app);
-        (app, jobs, results)
-    }
-
-    fn fit_result(app: &GuiApp, index: usize, side: usize) -> DecodeResult {
-        DecodeResult {
-            key: TexKey::for_entry(
-                &app.state.entries[index],
-                Variant::Fit,
-                app.decode_generation,
-            ),
-            index,
-            work_epoch: app.decoder.work_epoch.load(Ordering::Acquire),
-            image: Ok(egui::ColorImage::new([side, side], egui::Color32::WHITE)),
-            _memory_permit: None,
-        }
+        let queue = controlled_decode_queue(&mut app);
+        (app, queue)
     }
 
     #[test]
     fn a_texture_without_room_in_vram_is_explained_and_retried() {
         const MIB: u64 = 1024 * 1024;
         let temp = tempdir().unwrap();
-        let (mut app, jobs, results) = vram_test_app(temp.path());
+        let (mut app, queue) = vram_test_app(temp.path());
         let ctx = egui::Context::default();
         // The first frame uploads egui's font atlas.
         frame_output(&mut app, &ctx, true, 0.0);
@@ -6571,9 +6867,8 @@ mod tests {
         });
 
         // 4096² RGBA is 64 MiB, more than fits beside the window's buffers.
-        let result = fit_result(&app, 0, 4096);
-        let key = result.key.clone();
-        results.send(result).unwrap();
+        let key = fit_key(&app, 0);
+        queue.complete(key.clone(), decoded(0, [4096, 4096]));
         let output = frame_output(&mut app, &ctx, true, 0.5);
 
         assert!(output.textures_delta.set.is_empty(), "nothing is uploaded");
@@ -6585,10 +6880,8 @@ mod tests {
         ));
 
         // The shortfall stops the image from being decoded again ...
-        while jobs.try_recv().is_ok() {}
-        app.inflight.clear();
         frame_output(&mut app, &ctx, true, 1.0);
-        assert!(jobs.try_iter().all(|job| job.key != key));
+        assert!(!queue.is_outstanding(&key));
 
         // ... until memory is free and the retry delay has passed.
         app.observe_vram(VramReading {
@@ -6600,17 +6893,16 @@ mod tests {
         app.retry_vram_failures(shortfall.at + vram::RETRY_DELAY);
         assert!(app.vram_failed.is_empty());
         frame_output(&mut app, &ctx, true, 2.0);
-        assert!(jobs.try_iter().any(|job| job.key == key));
+        assert!(queue.is_outstanding(&key));
     }
 
     #[test]
     fn textures_the_driver_rejected_are_replaced_by_an_explanation() {
         let temp = tempdir().unwrap();
-        let (mut app, _jobs, results) = vram_test_app(temp.path());
+        let (mut app, queue) = vram_test_app(temp.path());
         let ctx = egui::Context::default();
-        let result = fit_result(&app, 0, 8);
-        let key = result.key.clone();
-        results.send(result).unwrap();
+        let key = fit_key(&app, 0);
+        queue.complete(key.clone(), decoded(0, [8, 8]));
         frame_output(&mut app, &ctx, true, 0.0);
         assert!(app.previews.contains(&key));
         assert_eq!(app.uploaded_last_frame, vec![(key.clone(), 8 * 8 * 4)]);
@@ -6633,7 +6925,7 @@ mod tests {
     }
 
     #[test]
-    fn gui_repaints_only_for_full_decode_queue_or_available_results() {
+    fn gui_repaints_only_for_available_results() {
         let temp = tempdir().unwrap();
         let entries = ["a.jpg", "b.jpg"]
             .into_iter()
@@ -6654,41 +6946,37 @@ mod tests {
             temp.path().to_path_buf(),
         );
         app.state.zoom_mode = ZoomMode::Fit;
-        let (jobs, results) = controlled_decode_queue(&mut app);
+        let queue = controlled_decode_queue(&mut app);
         let ctx = egui::Context::default();
         for time in 0..4 {
             frame_output(&mut app, &ctx, true, f64::from(time));
         }
         let output = frame_output(&mut app, &ctx, true, 4.0);
-        assert!(app.decode_retry_pending);
-        assert_eq!(repaint_delay(&output), Duration::from_millis(50));
-        let first = jobs.try_recv().unwrap();
-        frame_output(&mut app, &ctx, true, 5.0);
-        let second = jobs.try_recv().unwrap();
-        assert!(!app.decode_retry_pending);
+        assert_eq!(pending_indices(&queue), [0, 1]);
+        assert!(
+            repaint_delay(&output) > Duration::from_secs(60),
+            "pending work must not poll"
+        );
+        let first = queue.try_take().unwrap();
+        let second = queue.try_take().unwrap();
         let output = frame_output(&mut app, &ctx, true, 6.0);
         assert!(
             repaint_delay(&output) > Duration::from_secs(60),
-            "inflight jobs must not poll"
+            "running work must not poll"
         );
         let mut stale_key = first.key.clone();
         stale_key.generation = stale_key.generation.wrapping_add(1);
-        for key in [stale_key, first.key, second.key] {
-            results
-                .send(DecodeResult {
-                    key,
-                    index: 0,
-                    work_epoch: app.decoder.work_epoch.load(Ordering::Acquire),
-                    image: Ok(egui::ColorImage::new([1, 1], egui::Color32::WHITE)),
-                    _memory_permit: None,
-                })
-                .unwrap();
+        queue.complete(stale_key, decoded(0, [1, 1]));
+        for claim in [first, second] {
+            assert!(claim.finish(decoded(0, [1, 1])));
         }
         // Small textures fit one frame's upload budget together.
         let output = frame_output(&mut app, &ctx, true, 7.0);
         assert_eq!(app.previews.entries.len(), 2);
         assert_eq!(output.textures_delta.set.len(), 2);
-        assert!(app.inflight.is_empty());
+        for index in [0, 1] {
+            assert!(!queue.is_outstanding(&fit_key(&app, index)));
+        }
         let output = frame_output(&mut app, &ctx, true, 8.0);
         assert!(output.textures_delta.set.is_empty());
         assert!(
@@ -6718,7 +7006,7 @@ mod tests {
             false,
             temp.path().to_path_buf(),
         );
-        let (_jobs, results) = controlled_decode_queue(&mut app);
+        let queue = controlled_decode_queue(&mut app);
         let ctx = egui::Context::default();
         app.state.mode = ViewMode::Grid;
         // The first frame uploads egui's own font texture.
@@ -6727,15 +7015,10 @@ mod tests {
         let side = 2048;
         assert_eq!(side * side * 4 * 2, UPLOAD_BYTES_PER_FRAME);
         for (index, entry) in entries.iter().enumerate() {
-            results
-                .send(DecodeResult {
-                    key: TexKey::for_entry(entry, Variant::Thumb, 0),
-                    index,
-                    work_epoch: app.decoder.work_epoch.load(Ordering::Acquire),
-                    image: Ok(egui::ColorImage::new([side, side], egui::Color32::WHITE)),
-                    _memory_permit: None,
-                })
-                .unwrap();
+            queue.complete(
+                TexKey::for_entry(entry, Variant::Thumb, 0),
+                decoded(index, [side, side]),
+            );
         }
 
         let output = frame_output(&mut app, &ctx, true, 1.0);
@@ -6747,7 +7030,7 @@ mod tests {
     }
 
     #[test]
-    fn full_decode_queue_stops_retrying_while_unfocused_and_restarts_on_return() {
+    fn pending_decodes_are_dropped_while_unfocused_and_requested_again_on_return() {
         let temp = tempdir().unwrap();
         let entries = ["a.jpg", "b.jpg"]
             .into_iter()
@@ -6768,18 +7051,18 @@ mod tests {
             temp.path().to_path_buf(),
         );
         app.state.zoom_mode = ZoomMode::Fit;
-        let (_jobs, _results) = controlled_decode_queue(&mut app);
+        let queue = controlled_decode_queue(&mut app);
         let ctx = egui::Context::default();
         frame_output(&mut app, &ctx, true, 0.0);
-        assert!(app.decode_retry_pending);
+        assert_eq!(pending_indices(&queue), [0, 1]);
         for time in 1..4 {
             frame_output(&mut app, &ctx, false, f64::from(time));
         }
-        assert!(!app.decode_retry_pending);
+        assert!(pending_indices(&queue).is_empty());
         let output = frame_output(&mut app, &ctx, false, 4.0);
         assert!(repaint_delay(&output) > Duration::from_secs(60));
         frame_output(&mut app, &ctx, true, 5.0);
-        assert!(app.decode_retry_pending);
+        assert_eq!(pending_indices(&queue), [0, 1]);
     }
 
     #[test]
@@ -6820,7 +7103,7 @@ mod tests {
             if valid {
                 let output = frame_output(&mut app, &ctx, true, 4.0);
                 assert!(repaint_delay(&output) > Duration::from_secs(60));
-                assert!(!app.inflight.is_empty());
+                assert!(app.decoder.queue.is_outstanding(&fit_key(&app, 0)));
                 drop(permit);
             } else {
                 // No error job is submitted before the callback is installed.
@@ -6856,7 +7139,7 @@ mod tests {
             false,
             temp.path().to_path_buf(),
         );
-        let (_jobs, _results) = controlled_decode_queue(&mut app);
+        controlled_decode_queue(&mut app);
         let handle = video::PlaybackHandle::test_handle(path.clone(), false);
         let id = handle.id();
         app.video_events.activate(id);
@@ -7065,7 +7348,11 @@ mod tests {
         run_frame(&mut app, &ctx, vec![key_press(egui::Key::L)]);
         assert_eq!(app.state.current_index, 1, "navigation works mid-scan");
         assert!(
-            !app.inflight.is_empty(),
+            app.decoder.queue.is_outstanding(&TexKey::for_entry(
+                &app.state.entries[0],
+                Variant::Thumb,
+                app.decode_generation
+            )),
             "thumbnails of what was found are requested mid-scan"
         );
         app.toggle_queue_current_and_select_next_media();
@@ -8252,36 +8539,22 @@ mod tests {
             false,
             temp.path().to_path_buf(),
         );
-        let (jobs, results) = controlled_decode_queue(&mut app);
+        let queue = controlled_decode_queue(&mut app);
         let ctx = egui::Context::default();
         frame_output(&mut app, &ctx, true, 0.0);
-        let old = jobs.try_recv().unwrap();
+        let old = queue.try_take().unwrap();
+        let key = old.key.clone();
         frame_output(&mut app, &ctx, false, 1.0);
         frame_output(&mut app, &ctx, true, 2.0);
-        let current = jobs.try_recv().unwrap();
-        results
-            .send(DecodeResult {
-                key: old.key,
-                index: old.index,
-                work_epoch: old.work_epoch,
-                image: Ok(egui::ColorImage::new([1, 1], egui::Color32::WHITE)),
-                _memory_permit: None,
-            })
-            .unwrap();
+        assert!(!old.finish(decoded(0, [1, 1])));
         frame_output(&mut app, &ctx, true, 3.0);
-        assert!(app.inflight.contains(&current.key));
+        assert!(queue.is_outstanding(&key));
         assert!(app.previews.entries.is_empty());
         // A result whose file identity is no longer in the view is stale as well.
+        let current = queue.try_take().unwrap();
+        assert!(current.key == key);
         app.state.entries[0].file_len += 1;
-        results
-            .send(DecodeResult {
-                key: current.key,
-                index: current.index,
-                work_epoch: current.work_epoch,
-                image: Ok(egui::ColorImage::new([1, 1], egui::Color32::WHITE)),
-                _memory_permit: None,
-            })
-            .unwrap();
+        assert!(current.finish(decoded(0, [1, 1])));
         frame_output(&mut app, &ctx, true, 4.0);
         assert!(app.previews.entries.is_empty());
     }
