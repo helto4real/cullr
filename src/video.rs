@@ -31,6 +31,12 @@ use rodio::buffer::SamplesBuffer;
 
 static NEXT_PLAYBACK_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_RGBA_FRAME_BYTES: usize = 512 * 1024 * 1024;
+/// Frame threading holds about one decoded frame per thread (25 MB for 4K
+/// 10-bit) and delays the first frame by as many packets. On 4K60 clips 4, 8
+/// and 16 threads took 2.6, 1.5 and 1.1 ms per H.264 frame and 5.5, 3.2 and
+/// 2.4 ms per 10-bit HEVC frame, so 8 leave ample room below the 16.7 ms a
+/// frame lasts, while 16 took 180-400 MB more for about a millisecond.
+const MAX_PLAYBACK_DECODE_THREADS: usize = 8;
 
 pub struct PlaybackEvent {
     pub playback_id: u64,
@@ -195,6 +201,15 @@ struct VideoSetup {
     rotation: VideoRotation,
 }
 
+/// What a decoder is opened for, which decides how many threads it gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodePurpose {
+    Playback,
+    /// One frame. Many of these run in parallel already, and frame threading
+    /// would only delay the frame.
+    FirstFrame,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VideoRotation {
     None,
@@ -295,7 +310,7 @@ pub(crate) fn decode_first_frame_rgba_reserving<P>(
     if cancelled() {
         return Ok(None);
     }
-    let mut setup = open_video_setup(&mut input, cap)?;
+    let mut setup = open_video_setup(&mut input, cap, DecodePurpose::FirstFrame)?;
     let (output_width, output_height) = capped_dimensions_with_aspect(
         setup.decoder.width(),
         setup.decoder.height(),
@@ -418,7 +433,7 @@ fn run_video_playback(
         ended: false,
         error: None,
     });
-    let mut setup = open_video_setup(&mut input, cap)?;
+    let mut setup = open_video_setup(&mut input, cap, DecodePurpose::Playback)?;
     seek_input(&mut input, start_at).context("failed to seek video")?;
     setup.decoder.flush();
     spawn_audio_playback(path.clone(), controls.clone(), start_at);
@@ -578,7 +593,37 @@ fn wait_while_paused(controls: &Arc<PlaybackControls>, paused_total: &mut Durati
     *paused_total += paused_at.elapsed();
 }
 
-fn open_video_setup(input: &mut format::context::Input, cap: u32) -> Result<VideoSetup> {
+fn playback_decode_threads(available: usize) -> usize {
+    available.clamp(1, MAX_PLAYBACK_DECODE_THREADS)
+}
+
+fn open_video_decoder(
+    stream: &format::stream::Stream<'_>,
+    purpose: DecodePurpose,
+) -> Result<codec::decoder::Video> {
+    let mut context = codec::context::Context::from_parameters(stream.parameters())?;
+    let threads = match purpose {
+        DecodePurpose::Playback => {
+            playback_decode_threads(thread::available_parallelism().map_or(1, NonZero::get))
+        }
+        DecodePurpose::FirstFrame => 1,
+    };
+    // Not `set_threading`: it also replaces `thread_type`, whose default lets
+    // the codec choose between frame and slice threading.
+    //
+    // SAFETY: the context owns a valid AVCodecContext that is not open yet,
+    // which is when FFmpeg reads `thread_count`.
+    unsafe {
+        (*context.as_mut_ptr()).thread_count = threads as i32;
+    }
+    Ok(context.decoder().video()?)
+}
+
+fn open_video_setup(
+    input: &mut format::context::Input,
+    cap: u32,
+    purpose: DecodePurpose,
+) -> Result<VideoSetup> {
     let stream = input
         .streams()
         .best(media::Type::Video)
@@ -590,8 +635,7 @@ fn open_video_setup(input: &mut format::context::Input, cap: u32) -> Result<Vide
         .map(|rate| Duration::from_secs_f64(1.0 / rate))
         .unwrap_or_else(|| Duration::from_secs_f64(1.0 / 30.0));
     let rotation = stream_rotation(&stream);
-    let decoder_context = codec::context::Context::from_parameters(stream.parameters())?;
-    let decoder = decoder_context.decoder().video()?;
+    let decoder = open_video_decoder(&stream, purpose)?;
     let (width, height) = capped_dimensions_with_aspect(
         decoder.width(),
         decoder.height(),
@@ -993,6 +1037,80 @@ fn usable_channel_layout(layout: ChannelLayout, channels: u16) -> ChannelLayout 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Encode a short synthetic clip with the FFmpeg command line.
+    fn test_clip(dir: &Path, name: &str, source: &str, encoding: &[&str]) -> PathBuf {
+        let path = dir.join(name);
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg(source)
+            .args(encoding)
+            .arg("-y")
+            .arg(&path)
+            .status()
+            .expect("FFmpeg is required for the video tests");
+        assert!(status.success(), "FFmpeg failed to generate {name}");
+        path
+    }
+
+    /// B-frames, so decode order differs from display order.
+    const H264_B_FRAMES: [&str; 6] = ["-c:v", "libx264", "-bf", "3", "-pix_fmt", "yuv420p"];
+
+    #[test]
+    fn playback_threads_follow_the_machine_up_to_a_bound() {
+        assert_eq!(playback_decode_threads(0), 1);
+        assert_eq!(playback_decode_threads(4), 4);
+        assert_eq!(playback_decode_threads(64), MAX_PLAYBACK_DECODE_THREADS);
+    }
+
+    #[test]
+    fn only_playback_decodes_with_threads_and_its_frames_are_unchanged() {
+        ffmpeg::init().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = test_clip(
+            temp.path(),
+            "threads.mp4",
+            "testsrc2=s=64x48:r=25:d=1",
+            &H264_B_FRAMES,
+        );
+        let decode_all = |purpose| {
+            let mut input = format::input(&path).unwrap();
+            let mut setup = open_video_setup(&mut input, u32::MAX, purpose).unwrap();
+            // SAFETY: both contexts are valid for the duration of the reads.
+            let (threads, thread_type, default_type) = unsafe {
+                let context = setup.decoder.as_ptr();
+                let default = codec::context::Context::new();
+                (
+                    (*context).thread_count,
+                    (*context).thread_type,
+                    (*default.as_ptr()).thread_type,
+                )
+            };
+            assert_eq!(thread_type, default_type);
+            let mut frames = Vec::new();
+            for (_, packet) in input.packets() {
+                setup.decoder.send_packet(&packet).unwrap();
+                while let Some(frame) = receive_decoded_video_frame(&mut setup).unwrap() {
+                    let image = scale_video_frame(&mut setup, &frame.frame).unwrap();
+                    frames.push((frame.timestamp, image));
+                }
+            }
+            setup.decoder.send_eof().unwrap();
+            while let Some(frame) = receive_decoded_video_frame(&mut setup).unwrap() {
+                let image = scale_video_frame(&mut setup, &frame.frame).unwrap();
+                frames.push((frame.timestamp, image));
+            }
+            (threads as usize, frames)
+        };
+
+        let (threads, single) = decode_all(DecodePurpose::FirstFrame);
+        assert_eq!(threads, 1);
+        let (threads, threaded) = decode_all(DecodePurpose::Playback);
+        let available = thread::available_parallelism().map_or(1, NonZero::get);
+        assert_eq!(threads, playback_decode_threads(available));
+        assert_eq!(single.len(), 25);
+        assert!(single == threaded);
+    }
 
     #[test]
     fn first_frame_reservation_follows_the_stream_size() {
