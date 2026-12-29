@@ -101,7 +101,9 @@ Losing focus or loading another view cancels the work: it starts a new epoch, an
 results from an older epoch are discarded.
 
 Preview and thumbnail texture caches are bounded by both entry count and
-estimated RGBA bytes. Fit-mode previews prefetch up to eight nearby entries, as
+estimated RGBA bytes. The thumbnail budget grows when the grid on screen needs
+more, so visible cells never evict each other, and rows beyond the screen are not
+decoded while free VRAM is low. Fit-mode previews prefetch up to eight nearby entries, as
 many as the preview cache holds beside the shown one, without wrapping around the
 ends of the list. Original-pixel mode decodes only the current entry because a
 single source image can already be hundreds of megabytes.

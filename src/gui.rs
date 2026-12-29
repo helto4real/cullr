@@ -74,9 +74,11 @@ const PREVIEW_CACHE_ENTRIES: usize = 64;
 const THUMB_CACHE_ENTRIES: usize = 1024;
 const PREVIEW_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const THUMB_CACHE_BYTES: usize = 192 * 1024 * 1024;
-/// Thumbnail budget while free VRAM is low: still more than a screen of grid
-/// cells, so visible thumbnails do not thrash.
+/// Thumbnail budget while free VRAM is low. As with the normal budget, a grid
+/// that needs more to fill the screen gets it; see `wanted_decodes`.
 const THUMB_CACHE_PRESSURE_BYTES: usize = 64 * 1024 * 1024;
+/// The largest a thumbnail texture can be: a square one.
+const THUMB_MAX_BYTES: usize = (THUMB_CAP * THUMB_CAP * 4) as usize;
 const DECODE_RESULT_CAPACITY: usize = 32;
 /// Decoded textures handed to egui per frame. egui uploads every texture a
 /// frame creates before presenting it, so uploads are paced by bytes (a
@@ -555,10 +557,11 @@ fn preview_neighbours(current: usize, len: usize, forward: bool) -> impl Iterato
 
 /// The grid cells to decode, most useful first: the visible rows, then the
 /// rows about to scroll into view, nearest first, then those on the other
-/// side. Staying near the screen keeps the working set far below the texture
-/// cache, so visible thumbnails are never evicted: no thrash, no flicker.
+/// side. Staying near the screen keeps the working set small, however large
+/// the folder is.
 fn grid_decode_order(
     visible: std::ops::Range<usize>,
+    prefetch_rows: usize,
     cols: usize,
     len: usize,
     scrolling_down: bool,
@@ -566,8 +569,8 @@ fn grid_decode_order(
     let total_rows = len.div_ceil(cols);
     let end = visible.end.min(total_rows);
     let start = visible.start.min(end);
-    let below = end..(end + GRID_PREFETCH_ROWS).min(total_rows);
-    let above = (start.saturating_sub(GRID_PREFETCH_ROWS)..start).rev();
+    let below = end..(end + prefetch_rows).min(total_rows);
+    let above = (start.saturating_sub(prefetch_rows)..start).rev();
     let mut rows: Vec<usize> = (start..end).collect();
     if scrolling_down {
         rows.extend(below.chain(above));
@@ -2210,6 +2213,15 @@ impl GuiApp {
             ViewMode::Preview => (self.preview_variant(), self.wanted_previews()),
             ViewMode::Grid | ViewMode::DeleteQueueGrid => (Variant::Thumb, self.wanted_cells()),
         };
+        // The thumbnails on screen must all fit in the cache, or they would
+        // evict each other and be decoded again in every frame.
+        let cells = if variant == Variant::Thumb {
+            indices.len()
+        } else {
+            0
+        };
+        self.thumbs
+            .set_max_bytes(self.thumb_budget().max(cells * THUMB_MAX_BYTES));
         let cap = variant.decode_cap(self.max_texture_side);
         let mut wanted = Vec::with_capacity(indices.len());
         // Least important first, so cached textures end up most recently used
@@ -2257,10 +2269,16 @@ impl GuiApp {
         wanted
     }
 
+    /// The visible cells, then the rows around them unless VRAM is short.
     fn wanted_cells(&self) -> Vec<usize> {
         let slots = self.grid_slots();
         grid_decode_order(
             self.last_visible_rows.clone(),
+            if self.vram_pressure {
+                0
+            } else {
+                GRID_PREFETCH_ROWS
+            },
             self.grid_cols.max(1),
             slots.len(),
             self.grid_scrolling_down,
@@ -4677,11 +4695,19 @@ impl GuiApp {
         if change.pressured {
             tracing::warn!(free_mib, "free VRAM is low; releasing cached textures");
             self.previews.set_max_bytes(0);
-            self.thumbs.set_max_bytes(THUMB_CACHE_PRESSURE_BYTES);
         } else {
             tracing::info!(free_mib, "free VRAM recovered; resuming texture caching");
             self.previews.restore_default_budget();
-            self.thumbs.restore_default_budget();
+        }
+        self.thumbs.set_max_bytes(self.thumb_budget());
+    }
+
+    /// The thumbnail budget before a grid that needs more is considered.
+    fn thumb_budget(&self) -> usize {
+        if self.vram_pressure {
+            THUMB_CACHE_PRESSURE_BYTES
+        } else {
+            THUMB_CACHE_BYTES
         }
     }
 
@@ -6565,7 +6591,7 @@ mod tests {
     #[test]
     fn grid_cells_are_decoded_visible_first_then_in_the_scroll_direction() {
         let order = |visible, cols, len, down| {
-            grid_decode_order(visible, cols, len, down).collect::<Vec<usize>>()
+            grid_decode_order(visible, 3, cols, len, down).collect::<Vec<usize>>()
         };
 
         assert_eq!(
@@ -7042,6 +7068,60 @@ mod tests {
         let above = (rows.start - GRID_PREFETCH_ROWS..rows.start).rev();
         let expected: Vec<_> = rows.chain(above).chain(below).collect();
         assert_eq!(pending, expected, "scrolling up");
+    }
+
+    #[test]
+    fn a_large_grid_settles_even_when_vram_is_low() {
+        for pressured in [false, true] {
+            let (mut app, queue, ctx) = many_images_app(2000, 0, ViewMode::Grid);
+            app.set_vram_pressure(PressureChange {
+                pressured,
+                free_bytes: 0,
+            });
+            // Square thumbnails are the largest ones, and this window shows
+            // more of them than either budget holds.
+            let side = THUMB_CAP as usize;
+            let frame = |app: &mut GuiApp| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(5120.0, 2880.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| app.update_impl(ctx));
+            };
+            // The first frame finds out how many cells there are.
+            frame(&mut app);
+            frame(&mut app);
+            let visible = app.last_visible_rows.len() * app.grid_cols;
+            assert!(visible * THUMB_MAX_BYTES > app.thumb_budget());
+            let mut decodes = 0;
+            while let Some(index) = pending_indices(&queue).first().copied() {
+                let key = TexKey::for_entry(
+                    &app.state.entries[index],
+                    Variant::Thumb,
+                    app.decode_generation,
+                );
+                queue.complete(key, decoded(index, [side, side]));
+                decodes += 1;
+                assert!(decodes < 1000, "thumbnails are decoded over and over");
+                frame(&mut app);
+            }
+
+            let prefetched = if pressured {
+                0
+            } else {
+                GRID_PREFETCH_ROWS * app.grid_cols
+            };
+            assert_eq!(decodes, visible + prefetched);
+            assert_eq!(app.thumbs.entries.len(), decodes);
+
+            // Leaving the grid gives the extra room back.
+            app.state.mode = ViewMode::Preview;
+            frame(&mut app);
+            assert_eq!(app.thumbs.max_bytes, app.thumb_budget());
+        }
     }
 
     #[test]
