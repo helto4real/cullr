@@ -64,6 +64,12 @@ impl DrawController {
         })
     }
 
+    /// Left to the events that are reported: there is no card to read.
+    #[cfg(test)]
+    pub(crate) fn blind(started_on: Decision) -> Self {
+        Self::start_with(RenderMode::Auto, started_on, || {}, BLIND_INTERVAL, || None)
+    }
+
     fn start_with(
         mode: RenderMode,
         started_on: Decision,
@@ -181,7 +187,9 @@ mod tests {
     use flume::{Receiver, Sender};
 
     use super::*;
-    use crate::draw_policy::{CpuReason, Device};
+    use eframe::DrawDevice;
+
+    use crate::draw_policy::CpuReason;
 
     /// Only ever waited for in full by a test that fails.
     const PATIENCE: Duration = Duration::from_secs(30);
@@ -274,7 +282,7 @@ mod tests {
 
         // Free again, but not for long enough.
         fixture.controller.report(Event::FocusChanged(true));
-        fixture.controller.report(Event::Switched(Device::Cpu));
+        fixture.controller.report(Event::Switched(DrawDevice::Cpu));
         fixture.feed(reading(20));
         assert_eq!(fixture.controller.decision(), SHORT);
         assert_eq!(fixture.repaints(), 1);
@@ -360,7 +368,9 @@ mod tests {
         let fixture = Fixture::new(Duration::ZERO);
         fixture.wait_until_asked();
         fixture.feed(reading(0));
-        fixture.controller.report(Event::SwitchFailed(Device::Cpu));
+        fixture
+            .controller
+            .report(Event::SwitchFailed(DrawDevice::Cpu));
         assert_eq!(fixture.controller.decision(), Decision::Gpu);
         assert_eq!(fixture.repaints(), 2);
 

@@ -22,9 +22,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use eframe::egui;
+use eframe::{DrawDevice, DrawDeviceChange, egui};
 use indexmap::IndexSet;
 use lru::LruCache;
+#[cfg(target_os = "linux")]
+use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
 
 use crate::{
     browser::{
@@ -40,6 +42,9 @@ use crate::{
     },
     decode_queue::DecodeQueue,
     delete,
+    draw_controller::DrawController,
+    draw_policy::{CpuReason, Decision, Event as DrawEvent},
+    gpu_monitor,
     refresh::{
         BrowserRefreshScope, MediaRefreshOutput, MediaRefreshScope, MediaStreamUpdate,
         MetadataResult, MetadataService, ReadJob, ReadOutput, RefreshResult, RefreshService,
@@ -651,6 +656,19 @@ impl TextureCache {
         self.entries.contains(key)
     }
 
+    /// Remove the textures with these ids, which no longer show anything.
+    fn remove_lost(&mut self, lost: &[egui::TextureId]) {
+        let keys: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, cached)| lost.contains(&cached.handle.id()))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            self.remove(key);
+        }
+    }
+
     fn get(&mut self, key: &TexKey) -> Option<&CachedTexture> {
         self.entries.get(key)
     }
@@ -743,8 +761,14 @@ struct GuiApp {
     selection_autoplay_armed: bool,
     repeat_video: bool,
     auto_next: bool,
-    /// The window is drawn on the CPU (`--no-gpu`), shown in the status bar.
-    software_rendering: bool,
+    /// Decides whether the GPU or the CPU draws the window. `None` if that is
+    /// fixed for as long as cullr runs.
+    draw_control: Option<DrawController>,
+    /// When the window was asked to change between the two.
+    draw_change_started: Option<Instant>,
+    /// Why the CPU draws the window, shown in the status bar. `None` while the
+    /// GPU does.
+    cpu_reason: Option<CpuReason>,
     media_type_badges_visible: bool,
     video_progress_overlay_visible_until: f64,
     empty_media_target: PathBuf,
@@ -1038,7 +1062,9 @@ impl GuiApp {
             selection_autoplay_armed: false,
             repeat_video: false,
             auto_next,
-            software_rendering: false,
+            draw_control: None,
+            draw_change_started: None,
+            cpu_reason: None,
             media_type_badges_visible: true,
             video_progress_overlay_visible_until: 0.0,
             empty_media_target,
@@ -2348,6 +2374,11 @@ impl GuiApp {
                     pixels: color,
                     source_size,
                 }) => {
+                    // The CPU takes smaller textures than most GPUs, and the
+                    // window may have moved there since this was requested.
+                    if color.size[0].max(color.size[1]) > self.max_texture_side as usize {
+                        continue;
+                    }
                     let texture_bytes = u64::try_from(color.pixels.len())
                         .unwrap_or(u64::MAX)
                         .saturating_mul(4);
@@ -2360,6 +2391,9 @@ impl GuiApp {
                             free_mib = free_bytes / (1024 * 1024),
                             "not enough free VRAM to upload texture"
                         );
+                        if self.leaves_full_gpu() {
+                            continue;
+                        }
                         self.vram_failed.insert(
                             key,
                             VramShortfall {
@@ -4615,7 +4649,12 @@ i               info overlay
 q / esc         quit / close";
 
 impl eframe::App for GuiApp {
+    fn draw_device_changed(&mut self, change: &DrawDeviceChange, _: &mut eframe::Frame) {
+        self.finish_draw_device_change(change);
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.choose_draw_device(ctx, frame);
         if let Some(gl) = frame.gl() {
             let now = Instant::now();
             let reading = self.vram.sample(gl, now);
@@ -4640,6 +4679,92 @@ impl eframe::App for GuiApp {
 }
 
 impl GuiApp {
+    /// Ask for the window to be drawn by what [`DrawController`] wants, once
+    /// this frame is done.
+    fn choose_draw_device(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let Some(control) = &self.draw_control else {
+            return;
+        };
+        // A report may ask for a repaint, which takes the lock `input` holds.
+        let focused = ctx.input(|input| input.focused);
+        control.report(DrawEvent::FocusChanged(focused));
+        let drawn_by = frame.draw_device();
+        if drawn_by == DrawDevice::Gpu && frame.present_failed() {
+            control.report(DrawEvent::PresentFailed);
+        }
+        let decision = control.decision();
+        self.cpu_reason = match (drawn_by, decision) {
+            (DrawDevice::Gpu, _) => None,
+            (DrawDevice::Cpu, Decision::Cpu(reason)) => Some(reason),
+            // On its way back to the GPU.
+            (DrawDevice::Cpu, Decision::Gpu) => self.cpu_reason,
+        };
+        if decision.device() != drawn_by {
+            tracing::debug!(?drawn_by, ?decision, "changing what draws the window");
+            self.draw_change_started = Some(Instant::now());
+            // Every texture is copied over, so keep only what is on screen.
+            // The rest is decoded again, without making the window wait.
+            let visible_cells = self.last_visible_rows.len() * self.grid_cols;
+            self.previews.set_max_bytes(0);
+            self.thumbs
+                .set_max_bytes(THUMB_CACHE_PRESSURE_BYTES.max(visible_cells * THUMB_MAX_BYTES));
+            frame.request_draw_device(decision.device());
+        }
+    }
+
+    fn finish_draw_device_change(&mut self, change: &DrawDeviceChange) {
+        let elapsed = self.draw_change_started.take().map(|start| start.elapsed());
+        let drawn_by = change.device;
+        let event = if let Some(error) = &change.error {
+            tracing::warn!(?drawn_by, error, "cannot change what draws the window");
+            DrawEvent::SwitchFailed(match drawn_by {
+                DrawDevice::Gpu => DrawDevice::Cpu,
+                DrawDevice::Cpu => DrawDevice::Gpu,
+            })
+        } else {
+            let lost_textures = change.lost_textures.len();
+            tracing::info!(
+                ?drawn_by,
+                ?elapsed,
+                lost_textures,
+                "changed what draws the window"
+            );
+            self.forget_lost_textures(&change.lost_textures);
+            // What was known about VRAM concerns the old OpenGL context.
+            self.vram = VramMonitor::default();
+            self.vram_pressure = false;
+            self.vram_free_bytes = None;
+            self.vram_failed.clear();
+            self.uploaded_last_frame.clear();
+            DrawEvent::Switched(drawn_by)
+        };
+        self.apply_cache_budgets();
+        if let Some(control) = &self.draw_control {
+            control.report(event);
+        }
+    }
+
+    /// Drop textures that no longer exist, so that they are made again.
+    fn forget_lost_textures(&mut self, lost: &[egui::TextureId]) {
+        self.previews.remove_lost(lost);
+        self.thumbs.remove_lost(lost);
+        if let Some(active) = &mut self.active_video
+            && let Some(texture) = &active.texture
+            && lost.contains(&texture.id())
+        {
+            active.texture = None;
+        }
+    }
+
+    /// Report that a texture does not fit in VRAM. Returns whether the window
+    /// moves to the CPU because of that, where the texture will fit.
+    fn leaves_full_gpu(&self) -> bool {
+        self.draw_control.as_ref().is_some_and(|control| {
+            control.report(DrawEvent::UploadOutOfMemory);
+            control.decision().device() == DrawDevice::Cpu
+        })
+    }
+
     fn observe_vram(&mut self, reading: VramReading) {
         self.vram_free_bytes = Some(reading.free_bytes);
         if let Some(change) = reading.change {
@@ -4657,15 +4782,20 @@ impl GuiApp {
 
     /// The driver ran out of memory uploading last frame's textures, which
     /// then show as black. Which one failed is unknown, so all of them are
-    /// replaced by an explanation and retried once VRAM is free.
+    /// decoded again if the CPU takes over, and otherwise replaced by an
+    /// explanation and retried once VRAM is free.
     fn texture_uploads_failed(&mut self, now: Instant) {
         tracing::warn!(
             textures = self.uploaded_last_frame.len(),
             free_mib = self.vram_free_bytes.map(|bytes| bytes / (1024 * 1024)),
             "the GPU ran out of memory uploading textures"
         );
+        let leaves_gpu = self.leaves_full_gpu();
         for (key, bytes) in std::mem::take(&mut self.uploaded_last_frame) {
             self.textures(key.variant).remove(&key);
+            if leaves_gpu {
+                continue;
+            }
             self.vram_failed.insert(
                 key,
                 VramShortfall {
@@ -4686,9 +4816,16 @@ impl GuiApp {
         self.vram_pressure = change.pressured;
         if change.pressured {
             tracing::warn!(free_mib, "free VRAM is low; releasing cached textures");
-            self.previews.set_max_bytes(0);
         } else {
             tracing::info!(free_mib, "free VRAM recovered; resuming texture caching");
+        }
+        self.apply_cache_budgets();
+    }
+
+    fn apply_cache_budgets(&mut self) {
+        if self.vram_pressure {
+            self.previews.set_max_bytes(0);
+        } else {
             self.previews.restore_default_budget();
         }
         self.thumbs.set_max_bytes(self.thumb_budget());
@@ -4813,9 +4950,9 @@ impl GuiApp {
             ui.horizontal(|ui| {
                 ui.monospace(APP_IDENTITY);
                 ui.separator();
-                if self.software_rendering {
-                    ui.label("CPU")
-                        .on_hover_text("Drawn on the CPU, without video memory");
+                if let Some(reason) = self.cpu_reason {
+                    let (label, explanation) = describe_cpu_reason(reason);
+                    ui.label(label).on_hover_text(explanation);
                     ui.separator();
                 }
                 if let Some(yank) = yank {
@@ -5369,6 +5506,31 @@ fn focus_playback_effect(
     }
 }
 
+/// What the status bar says while the CPU draws the window, and its tooltip.
+fn describe_cpu_reason(reason: CpuReason) -> (&'static str, &'static str) {
+    match reason {
+        CpuReason::VideoMemoryShort => (
+            "CPU: VRAM is full",
+            "Drawn on the CPU because other programs use nearly all the video memory.\n\
+             Returns to the GPU once enough is free.",
+        ),
+        CpuReason::GpuBusy => (
+            "CPU: GPU is busy",
+            "Drawn on the CPU because another program keeps the GPU busy.\n\
+             Returns to the GPU once it has been free for a while.",
+        ),
+        CpuReason::GpuUnusable => (
+            "CPU: GPU failed",
+            "Drawn on the CPU because the GPU could not show the window.\n\
+             Tries the GPU again after a while.",
+        ),
+        CpuReason::ChosenByUser => (
+            "CPU",
+            "Drawn on the CPU, without video memory, as chosen on the command line.",
+        ),
+    }
+}
+
 pub fn run(cli: Cli) -> Result<()> {
     let render_mode = cli.render_mode()?;
     let mut app = prepare_launch(&cli)?;
@@ -5384,6 +5546,7 @@ pub fn run(cli: Cli) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_IDENTITY)
             .with_inner_size([1280.0, 800.0]),
+        cpu_fallback: render_mode == RenderMode::Auto,
         ..Default::default()
     };
     // Set once the app runs: from then on it holds state a restart would lose.
@@ -5393,17 +5556,15 @@ pub fn run(cli: Cli) -> Result<()> {
         APP_IDENTITY,
         options,
         Box::new(move |cc| {
-            if render_mode == RenderMode::Cpu {
-                software_gl::verify(cc.gl.as_deref())?;
-            } else if render_mode == RenderMode::Auto
-                && let Some(free_bytes) = cc.gl.as_deref().and_then(vram::shortage_at_launch)
-                && software_gl::is_available()
-            {
-                let free_mib = free_bytes / (1024 * 1024);
-                return Err(format!("only {free_mib} MiB of video memory is free").into());
+            match render_mode {
+                RenderMode::Auto => app.draw_control = control_draw_device(cc)?,
+                RenderMode::Gpu => {}
+                RenderMode::Cpu => {
+                    software_gl::verify(cc.gl.as_deref())?;
+                    app.cpu_reason = Some(CpuReason::ChosenByUser);
+                }
             }
             app_started.set(true);
-            app.software_rendering = render_mode == RenderMode::Cpu;
             app.attach_watcher(&cc.egui_ctx);
             app.start_launch_load();
             Ok(Box::new(app))
@@ -5421,6 +5582,54 @@ pub fn run(cli: Cli) -> Result<()> {
         return Err(software_gl::relaunch());
     }
     Err(anyhow!("eframe failed: {error}"))
+}
+
+/// Start to watch the GPU, if the open window can be moved to the CPU and back.
+/// Where it cannot, a full GPU is an error, upon which cullr restarts.
+fn control_draw_device(cc: &eframe::CreationContext) -> Result<Option<DrawController>> {
+    let shortage = match cc.draw_device {
+        DrawDevice::Gpu => cc
+            .gl
+            .as_deref()
+            .and_then(vram::shortage_at_launch)
+            .filter(|_| software_gl::is_available()),
+        DrawDevice::Cpu => None,
+    };
+    if !can_change_draw_device(cc) {
+        return match shortage {
+            Some(free_bytes) => Err(anyhow!(
+                "only {} MiB of video memory is free",
+                free_bytes / (1024 * 1024)
+            )),
+            None => Ok(None),
+        };
+    }
+    let decision = match (cc.draw_device, shortage) {
+        (DrawDevice::Cpu, _) => Decision::Cpu(CpuReason::GpuUnusable),
+        (DrawDevice::Gpu, Some(_)) => Decision::Cpu(CpuReason::VideoMemoryShort),
+        (DrawDevice::Gpu, None) => Decision::Gpu,
+    };
+    let card = cc.get_proc_address.and_then(gpu_monitor::current_card);
+    let ctx = cc.egui_ctx.clone();
+    Ok(Some(DrawController::start(
+        RenderMode::Auto,
+        decision,
+        card,
+        move || ctx.request_repaint(),
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn can_change_draw_device(cc: &eframe::CreationContext) -> bool {
+    let is_wayland = cc
+        .display_handle()
+        .is_ok_and(|display| matches!(display.as_raw(), RawDisplayHandle::Wayland(_)));
+    is_wayland && software_gl::is_available()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn can_change_draw_device(_cc: &eframe::CreationContext) -> bool {
+    false
 }
 
 /// Whether a launch failed for want of a usable GPU, rather than a window.
@@ -7267,17 +7476,17 @@ mod tests {
             change: None,
         });
 
-        // 4096² RGBA is 64 MiB, more than fits beside the window's buffers.
+        // 2048² RGBA is 16 MiB, more than fits beside the window's buffers.
         let key = fit_key(&app, 0);
-        queue.complete(key.clone(), decoded(0, [4096, 4096]));
+        queue.complete(key.clone(), decoded(0, [2048, 2048]));
         let output = frame_output(&mut app, &ctx, true, 0.5);
 
         assert!(output.textures_delta.set.is_empty(), "nothing is uploaded");
         assert!(!app.previews.contains(&key));
         let shortfall = app.vram_failed[&key];
-        assert_eq!(shortfall.needed_bytes, 64 * MIB);
+        assert_eq!(shortfall.needed_bytes, 16 * MIB);
         assert!(shortfall.describe("a.jpg").starts_with(
-            "Not enough free video memory to show a.jpg\nIt needs 64 MiB; 64 MiB is free."
+            "Not enough free video memory to show a.jpg\nIt needs 16 MiB; 64 MiB is free."
         ));
 
         // The shortfall stops the image from being decoded again ...
@@ -7319,6 +7528,103 @@ mod tests {
                 .describe("a.jpg")
                 .contains("The GPU ran out of memory while uploading it")
         );
+    }
+
+    fn draw_device_change(device: DrawDevice, error: Option<&str>) -> DrawDeviceChange {
+        DrawDeviceChange {
+            device,
+            error: error.map(str::to_owned),
+            lost_textures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_full_gpu_moves_the_window_to_the_cpu() {
+        let temp = tempdir().unwrap();
+        let (mut app, queue) = vram_test_app(temp.path());
+        app.draw_control = Some(DrawController::blind(Decision::Gpu));
+        let ctx = egui::Context::default();
+        let mut gpu_frame = eframe::Frame::_new_kittest();
+        app.choose_draw_device(&ctx, &mut gpu_frame);
+        assert!(app.draw_change_started.is_none(), "the GPU will do");
+        let (shown, neighbour) = (fit_key(&app, 0), fit_key(&app, 1));
+        queue.complete(neighbour.clone(), decoded(1, [8, 8]));
+        frame_output(&mut app, &ctx, true, 0.0);
+        queue.complete(shown.clone(), decoded(0, [8, 8]));
+        frame_output(&mut app, &ctx, true, 1.0);
+        assert_eq!(app.previews.entries.len(), 2);
+
+        // Nothing has to be explained: the CPU has room for the texture.
+        app.uploaded_last_frame = vec![(neighbour.clone(), 8 * 8 * 4)];
+        app.texture_uploads_failed(Instant::now());
+        assert!(app.vram_failed.is_empty());
+        assert!(!app.previews.contains(&neighbour));
+
+        queue.complete(neighbour.clone(), decoded(1, [8, 8]));
+        frame_output(&mut app, &ctx, true, 2.0);
+        assert_eq!(app.previews.entries.len(), 2);
+        app.choose_draw_device(&ctx, &mut gpu_frame);
+        assert!(app.draw_change_started.is_some(), "the change is requested");
+        assert_eq!(app.previews.entries.len(), 1, "only what is shown moves");
+        assert!(app.previews.contains(&shown));
+
+        app.vram_pressure = true;
+        app.vram_free_bytes = Some(0);
+        let id = app.previews.get(&shown).unwrap().handle.id();
+        app.finish_draw_device_change(&DrawDeviceChange {
+            lost_textures: vec![id],
+            ..draw_device_change(DrawDevice::Cpu, None)
+        });
+
+        assert!(!app.previews.contains(&shown), "it is decoded again");
+        assert_eq!(app.previews.resident_bytes, 0);
+        assert!(!app.vram_pressure);
+        assert_eq!(app.vram_free_bytes, None);
+        assert_eq!(app.previews.max_bytes, PREVIEW_CACHE_BYTES);
+        frame_output(&mut app, &ctx, true, 3.0);
+        assert!(queue.is_outstanding(&shown));
+    }
+
+    #[test]
+    fn a_window_that_must_stay_on_a_full_gpu_explains_what_is_missing() {
+        let temp = tempdir().unwrap();
+        let (mut app, queue) = vram_test_app(temp.path());
+        app.draw_control = Some(DrawController::blind(Decision::Gpu));
+        let ctx = egui::Context::default();
+        let key = fit_key(&app, 0);
+        queue.complete(key.clone(), decoded(0, [8, 8]));
+        frame_output(&mut app, &ctx, true, 0.0);
+        app.texture_uploads_failed(Instant::now());
+        app.choose_draw_device(&ctx, &mut eframe::Frame::_new_kittest());
+
+        app.finish_draw_device_change(&draw_device_change(DrawDevice::Gpu, Some("no Mesa")));
+
+        assert_eq!(app.previews.max_bytes, PREVIEW_CACHE_BYTES);
+        queue.complete(key.clone(), decoded(0, [8, 8]));
+        frame_output(&mut app, &ctx, true, 1.0);
+        app.texture_uploads_failed(Instant::now());
+        assert!(app.vram_failed.contains_key(&key));
+    }
+
+    #[test]
+    fn a_picture_too_large_for_the_new_renderer_is_decoded_again() {
+        let temp = tempdir().unwrap();
+        let (mut app, queue) = vram_test_app(temp.path());
+        let ctx = egui::Context::default();
+        let key = fit_key(&app, 0);
+        queue.complete(key.clone(), decoded(0, [TEST_MAX_TEXTURE_SIDE + 1, 1]));
+
+        let output = frame_output(&mut app, &ctx, true, 0.0);
+
+        assert!(
+            output
+                .textures_delta
+                .set
+                .iter()
+                .all(|(id, _)| *id == egui::TextureId::default())
+        );
+        assert!(!app.previews.contains(&key));
+        assert!(queue.is_outstanding(&key));
     }
 
     fn repaint_delay(output: &egui::FullOutput) -> Duration {
@@ -7584,6 +7890,9 @@ mod tests {
         assert!(active.ended);
         assert!(app.status.contains("synthetic error"));
     }
+
+    /// What egui assumes when nobody tells it, as in `frame_output`.
+    const TEST_MAX_TEXTURE_SIDE: usize = 2048;
 
     fn frame_output(
         app: &mut GuiApp,

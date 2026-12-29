@@ -4,7 +4,6 @@ pub mod clipboard;
 pub mod decode;
 mod decode_queue;
 pub mod delete;
-#[expect(dead_code, reason = "gui.rs does not switch a running window yet")]
 mod draw_controller;
 mod draw_policy;
 mod gpu_monitor;

@@ -9,6 +9,8 @@
 
 use std::time::{Duration, Instant};
 
+use eframe::DrawDevice;
+
 use crate::{
     cli::RenderMode,
     vram::{LAUNCH_MIN_TOTAL_BYTES, PRESSURE_ENTER_FREE_BYTES},
@@ -43,12 +45,6 @@ const MAX_CALM_PERIOD: Duration = Duration::from_secs(120);
 /// They come every 500 ms and take 4 ms at worst.
 const MAX_READING_GAP: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Device {
-    Gpu,
-    Cpu,
-}
-
 /// Why the window should be drawn on the CPU: what made cullr leave the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CpuReason {
@@ -66,10 +62,10 @@ pub(crate) enum Decision {
 }
 
 impl Decision {
-    pub(crate) fn device(self) -> Device {
+    pub(crate) fn device(self) -> DrawDevice {
         match self {
-            Self::Gpu => Device::Gpu,
-            Self::Cpu(_) => Device::Cpu,
+            Self::Gpu => DrawDevice::Gpu,
+            Self::Cpu(_) => DrawDevice::Cpu,
         }
     }
 }
@@ -100,10 +96,6 @@ impl GpuReading {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "gui.rs does not switch a running window yet")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     /// A frame drawn by the GPU could not be shown.
@@ -112,9 +104,9 @@ pub(crate) enum Event {
     UploadOutOfMemory,
     FocusChanged(bool),
     /// The window is now drawn by this device, as wanted.
-    Switched(Device),
+    Switched(DrawDevice),
     /// The window could not be handed to this device.
-    SwitchFailed(Device),
+    SwitchFailed(DrawDevice),
 }
 
 /// A stretch of time in which nothing spoke against returning to the GPU.
@@ -200,14 +192,14 @@ impl DrawPolicy {
                 self.focused = focused;
                 self.return_if_due(now);
             }
-            Event::Switched(Device::Gpu) if on_gpu => self.returned_at = Some(now),
+            Event::Switched(DrawDevice::Gpu) if on_gpu => self.returned_at = Some(now),
             // Counts as leaving right after returning.
-            Event::SwitchFailed(Device::Gpu) if on_gpu => {
+            Event::SwitchFailed(DrawDevice::Gpu) if on_gpu => {
                 self.returned_at = Some(now);
                 self.leave_gpu(CpuReason::GpuUnusable, now);
             }
             // What the CPU needs to draw does not appear while cullr runs.
-            Event::SwitchFailed(Device::Cpu) => {
+            Event::SwitchFailed(DrawDevice::Cpu) => {
                 self.decision = Decision::Gpu;
                 self.settled = true;
             }
@@ -215,7 +207,7 @@ impl DrawPolicy {
             Event::PresentFailed
             | Event::UploadOutOfMemory
             | Event::Switched(_)
-            | Event::SwitchFailed(Device::Gpu) => {}
+            | Event::SwitchFailed(DrawDevice::Gpu) => {}
         }
     }
 
@@ -500,7 +492,7 @@ mod tests {
                     &[
                         Tell(Event::UploadOutOfMemory),
                         Tell(Event::PresentFailed),
-                        Tell(Event::Switched(Device::Cpu)),
+                        Tell(Event::Switched(DrawDevice::Cpu)),
                         Tell(Event::PresentFailed),
                     ],
                     &[(0.0, SHORT)],
@@ -671,7 +663,7 @@ mod tests {
             Read(10.5, free()),
             // The window took its time to change over.
             Wait(29.5),
-            Tell(Event::Switched(Device::Gpu)),
+            Tell(Event::Switched(DrawDevice::Gpu)),
             Wait(50.0),
             Tell(Event::UploadOutOfMemory),
             Read(60.0, free()),
@@ -688,7 +680,7 @@ mod tests {
 
     #[test]
     fn a_failed_return_waits_twice_as_long() {
-        let failed = Tell(Event::SwitchFailed(Device::Gpu));
+        let failed = Tell(Event::SwitchFailed(DrawDevice::Gpu));
         check(
             BUSY,
             &[
@@ -738,7 +730,7 @@ mod tests {
 
     #[test]
     fn without_readings_the_gpu_is_tried_again_after_a_minute() {
-        let failed = Tell(Event::SwitchFailed(Device::Gpu));
+        let failed = Tell(Event::SwitchFailed(DrawDevice::Gpu));
         check(
             GPU,
             &[
@@ -857,7 +849,7 @@ mod tests {
                 &[
                     FOCUS,
                     Read(5.0, reading(100, 100)),
-                    Tell(Event::SwitchFailed(Device::Cpu)),
+                    Tell(Event::SwitchFailed(DrawDevice::Cpu)),
                     Read(60.0, reading(100, 100)),
                     Tell(Event::PresentFailed),
                     Tell(Event::UploadOutOfMemory),
@@ -870,7 +862,7 @@ mod tests {
         let mut policy = DrawPolicy::new(RenderMode::Auto, GPU, now);
         assert!(!policy.is_settled());
         policy.handle(Event::PresentFailed, now);
-        policy.handle(Event::SwitchFailed(Device::Cpu), now);
+        policy.handle(Event::SwitchFailed(DrawDevice::Cpu), now);
         assert!(policy.is_settled());
     }
 
@@ -881,8 +873,8 @@ mod tests {
             Read(30.0, reading(100, 100)),
             Tell(Event::PresentFailed),
             Tell(Event::UploadOutOfMemory),
-            Tell(Event::SwitchFailed(Device::Cpu)),
-            Tell(Event::SwitchFailed(Device::Gpu)),
+            Tell(Event::SwitchFailed(DrawDevice::Cpu)),
+            Tell(Event::SwitchFailed(DrawDevice::Gpu)),
             Read(300.0, free()),
         ];
         let chosen = Decision::Cpu(CpuReason::ChosenByUser);

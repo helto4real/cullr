@@ -1149,6 +1149,7 @@ dependencies = [
  "libloading",
  "lru",
  "notify",
+ "raw-window-handle",
  "rodio",
  "tempfile",
  "thiserror 2.0.18",

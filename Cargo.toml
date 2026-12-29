@@ -48,6 +48,8 @@ libc = "0.2"
 # Loads NVIDIA's management library, when there is one, to read the GPU's load.
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.8"
+# Tells Wayland from X11; only on Wayland can the window move to the CPU.
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }

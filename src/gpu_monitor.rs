@@ -37,7 +37,6 @@ pub(crate) enum DrmCard {}
 /// The card that draws the window. Must be asked where the window's OpenGL
 /// context is current, with the functions of that context.
 #[cfg(target_os = "linux")]
-#[expect(dead_code, reason = "gui.rs does not switch a running window yet")]
 pub(crate) fn current_card(get_proc_address: GetProcAddress) -> Option<DrmCard> {
     let card = egl::current_device_file(get_proc_address)
         .as_deref()
@@ -47,7 +46,6 @@ pub(crate) fn current_card(get_proc_address: GetProcAddress) -> Option<DrmCard> 
 }
 
 #[cfg(not(target_os = "linux"))]
-#[expect(dead_code, reason = "gui.rs does not switch a running window yet")]
 pub(crate) fn current_card(_get_proc_address: GetProcAddress) -> Option<DrmCard> {
     None
 }
