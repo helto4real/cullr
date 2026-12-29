@@ -70,7 +70,7 @@ Usage: cullr [OPTIONS] [PATH]...
 | `--dry-run-delete` | Exercise the delete flow without deleting files. |
 | `--hidden` | Include hidden files and directories. |
 | `--auto-next` | Automatically advance to the next video when playback ends. |
-| `--render <RENDER>` | What draws the window: `auto`, `gpu`, or `cpu`. Defaults to `auto`, which uses the GPU unless it is full, busy or unusable. `gpu` never leaves the GPU, and `cpu` uses no VRAM (Linux only); see [Running Without the GPU](#running-without-the-gpu). |
+| `--render <RENDER>` | What draws the window: `auto`, `gpu`, or `cpu`. Defaults to `auto`, which uses the GPU unless it is full, busy or unusable, or the window is left in the background. `gpu` never leaves the GPU, and `cpu` uses no VRAM (Linux only); see [Running Without the GPU](#running-without-the-gpu). |
 | `--no-gpu` | Short for `--render cpu`. Cannot be combined with `--render gpu`. |
 
 If no path or directory is supplied, `cullr` opens the current working
@@ -104,6 +104,10 @@ background:
   (or half of it, on a smaller card) and been at most 50 % busy for 10 seconds.
   If it is driven out again within a minute, it waits longer each time, up to 2
   minutes.
+- It also moves to the CPU after 30 seconds without focus, so that a program
+  started meanwhile, such as an LLM, finds that VRAM free. It is back on the GPU
+  about half a second after the window gets focus again, unless the GPU is short
+  of memory or busy by then.
 
 The status bar shows `CPU` and the reason while the CPU draws the window. To
 choose for yourself, use `--render cpu` (or `--no-gpu`) or `--render gpu`:
@@ -119,8 +123,9 @@ cullr --render cpu /path/to/media
   the CPU until it is closed.
 - NVIDIA cards are read through the driver's NVML library, and AMD cards through
   sysfs. With other cards, and with less than 2 GiB of VRAM as on most integrated
-  GPUs, low VRAM is not noticed until something fails. After that, `cullr` tries
-  the GPU again after a minute.
+  GPUs, low VRAM is not noticed until something fails, and the window keeps its
+  VRAM in the background. After a failure, `cullr` tries the GPU again after a
+  minute.
 - Moving takes about a tenth of a second, or half a second when the GPU is fully
   loaded. The window stands still meanwhile.
 - Textures use ordinary RAM instead of VRAM, and drawing uses more CPU, most

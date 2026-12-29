@@ -88,12 +88,13 @@ The core safety and privacy invariants are:
 
 `src/draw_policy.rs`
 : Decides whether the GPU or the CPU should draw the window, from readings of
-  the graphics card and events such as a frame that could not be shown. Pure
-  logic: time is passed in.
+  the graphics card and events such as a frame that could not be shown or a
+  change of focus. Pure logic: time is passed in.
 
 `src/draw_controller.rs`
 : Feeds the policy from a background thread and wakes the UI when the decision
-  changes.
+  changes. An idle window in the background paints no frames, so nothing else
+  would notice that it is time to give its VRAM back.
 
 `src/gpu_monitor.rs`
 : Finds the card that draws the window, and reads its free VRAM and load through
@@ -139,6 +140,13 @@ The vendored `eframe` can hand the open window over between the GPU and the CPU
 (see `vendor/README.md`). Every texture moves along, so the caches are first cut
 down to what is on screen; the rest is decoded again. The GPU's OpenGL context is
 closed, since NVIDIA's driver returns the VRAM only then.
+
+cullr leaves the GPU for two kinds of reasons. When another program or a failure
+drives it out, it returns only after a calm period, which doubles if it is driven
+out again soon. When its window is left in the background it leaves by choice, to
+make room for programs that look at the free VRAM only once, such as LLM runtimes.
+It then returns as soon as the window is used again, without a calm period and
+without any effect on the next one.
 
 Video playback uses a small bounded event channel. If rendering falls behind,
 superseded frames are dropped while terminal metadata, error, and ended events
