@@ -15,7 +15,7 @@ use anyhow::{Context as AnyhowContext, Result, anyhow};
 use eframe::egui;
 use ffmpeg::{
     ChannelLayout, Packet, Rational, codec,
-    codec::packet::side_data::Type as PacketSideDataType,
+    codec::packet::{Ref as _, side_data::Type as PacketSideDataType},
     format, frame, media,
     software::{
         resampling::context::Context as ResampleContext,
@@ -504,9 +504,13 @@ fn next_video_packet(
 /// Whether the first packet of a video holds the first frame on display: a
 /// keyframe that no later packet precedes. After an open GOP's keyframe come
 /// frames shown before it, so the packet that follows tells. Without
-/// timestamps there is no telling.
+/// timestamps there is no telling. A keyframe from before the point where a
+/// trimmed clip starts is marked to be decoded but not shown.
 fn first_packet_stands_alone(first: &Packet, next: Option<&Packet>) -> bool {
+    // SAFETY: the packet is valid for the duration of the read.
+    let flags = unsafe { (*first.as_ptr()).flags };
     first.is_key()
+        && flags & ffmpeg::ffi::AV_PKT_FLAG_DISCARD == 0
         && next.is_none_or(|next| match (first.pts(), next.pts()) {
             (Some(first), Some(next)) => next > first,
             _ => false,
@@ -1340,6 +1344,8 @@ fn usable_channel_layout(layout: ChannelLayout, channels: u16) -> ChannelLayout 
 
 #[cfg(test)]
 mod tests {
+    use ffmpeg::codec::packet::Mut as _;
+
     use super::*;
 
     /// Encode a short synthetic clip with the FFmpeg command line.
@@ -1576,6 +1582,11 @@ mod tests {
             Some(&packet(false, Some(14)))
         ));
         assert!(!first_packet_stands_alone(&packet(false, Some(10)), None));
+
+        let mut hidden = packet(true, Some(10));
+        // SAFETY: the packet is valid for the duration of the write.
+        unsafe { (*hidden.as_mut_ptr()).flags |= ffmpeg::ffi::AV_PKT_FLAG_DISCARD };
+        assert!(!first_packet_stands_alone(&hidden, None));
     }
 
     #[test]
