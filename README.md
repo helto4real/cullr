@@ -358,6 +358,20 @@ cargo build --release --locked
 The tests cover scanning, sorting, decode sizing, video first-frame decode,
 delete safety, and the dry-run delete path.
 
+Measure image decoding, thumbnail throughput, video playback and scanning, and
+compare the results before and after a change:
+
+```sh
+cargo bench --bench media -- --save before
+cargo bench --bench media -- --compare before
+```
+
+The first run generates about 270 MB of test media with the `ffmpeg` command
+line, in a cache folder under `target`. Set `CULLR_BENCH_DIR` to an absolute path
+to share that folder between checkouts, and add a name such as `image/jpeg` to run
+only the matching cases. Single-threaded timings depend on the CPU core they run
+on; the header of `benches/media.rs` shows how to pin them.
+
 ## License
 
 MIT

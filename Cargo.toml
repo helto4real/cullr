@@ -48,6 +48,11 @@ windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] 
 [dev-dependencies]
 tempfile = "3"
 
+# Measures decoding, playback and scanning; see the header of benches/media.rs.
+[[bench]]
+name = "media"
+harness = false
+
 # ffmpeg-next 8.1.0 does not yet account for the FFmpeg 9 API/ABI changes.
 # Keep the published versions locked while carrying the minimal compatibility
 # patch locally until upstream ships equivalent support.
