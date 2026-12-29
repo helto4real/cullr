@@ -39,6 +39,17 @@ const MAX_RGBA_FRAME_BYTES: usize = 512 * 1024 * 1024;
 /// frame lasts, while 16 took 180-400 MB more for about a millisecond.
 const MAX_PLAYBACK_DECODE_THREADS: usize = 8;
 
+/// The longest the picture stands still before an overdue frame is shown.
+const MAX_STILL_PICTURE: Duration = Duration::from_millis(100);
+/// How long playback must be on time with skipped frames before the decoder
+/// tries all of them again. A machine that only had to catch up, as after a
+/// seek, soon decodes everything; one that is too slow gets a visible hitch
+/// from each try, so the wait doubles after every one that fails.
+const MIN_FULL_DECODE_WAIT: Duration = Duration::from_millis(250);
+const MAX_FULL_DECODE_WAIT: Duration = Duration::from_secs(4);
+/// A try that lasted this long did not fail; what follows is a new problem.
+const STEADY_FULL_DECODE: Duration = Duration::from_secs(10);
+
 pub struct PlaybackEvent {
     pub playback_id: u64,
     pub path: PathBuf,
@@ -228,6 +239,94 @@ struct PlaybackTimeline {
     sent_frames: u64,
     frame_duration: Duration,
     duration: Option<Duration>,
+    /// When a frame was last shown, on the playback clock.
+    last_shown: Option<Duration>,
+    decode_load: DecodeLoad,
+}
+
+impl PlaybackTimeline {
+    /// Time played: wall time since the start, without the pauses.
+    fn clock(&self) -> Duration {
+        self.playback_start
+            .elapsed()
+            .saturating_sub(self.paused_total)
+    }
+}
+
+/// How much of the stream the decoder works through.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DecodeLoad {
+    /// Playback fell behind, so frames no other frame depends on are skipped.
+    skips_frames: bool,
+    /// On the playback clock: when a frame was last overdue while skipping
+    /// frames, otherwise when decoding all of them began.
+    since: Duration,
+    /// How long playback must be on time before skipping ends.
+    full_decode_wait: Duration,
+}
+
+impl DecodeLoad {
+    fn discard(self) -> codec::discard::Discard {
+        if self.skips_frames {
+            codec::discard::Discard::NonReference
+        } else {
+            codec::discard::Discard::Default
+        }
+    }
+
+    /// The load after a frame. `stuck` means dropping overdue frames did not
+    /// keep the picture moving.
+    fn after_frame(mut self, clock: Duration, on_time: bool, stuck: bool) -> Self {
+        let lasted = clock.saturating_sub(self.since);
+        if self.skips_frames {
+            if !on_time {
+                self.since = clock;
+            } else if lasted >= self.full_decode_wait {
+                self.skips_frames = false;
+                self.since = clock;
+            }
+        } else if stuck {
+            self.full_decode_wait = if lasted < STEADY_FULL_DECODE {
+                (self.full_decode_wait * 2).clamp(MIN_FULL_DECODE_WAIT, MAX_FULL_DECODE_WAIT)
+            } else {
+                MIN_FULL_DECODE_WAIT
+            };
+            self.skips_frames = true;
+            self.since = clock;
+        }
+        self
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FramePace {
+    show: bool,
+    decode_load: DecodeLoad,
+}
+
+/// Whether to show a decoded frame, and how much to decode from here on.
+///
+/// Overdue frames are dropped so playback catches up with its clock, but a
+/// machine that never catches up still shows one every `MAX_STILL_PICTURE`.
+/// Needing that also means dropping was not enough, so the decoder skips
+/// frames until playback has been on time for a while.
+///
+/// `clock` and `last_shown` are on the playback clock, and `lateness` is how
+/// far `clock` is past the frame's own time.
+fn pace_frame(
+    clock: Duration,
+    lateness: Duration,
+    frame_duration: Duration,
+    last_shown: Option<Duration>,
+    decode_load: DecodeLoad,
+) -> FramePace {
+    let on_time = lateness <= frame_duration;
+    let stands_still =
+        last_shown.is_some_and(|shown| clock.saturating_sub(shown) >= MAX_STILL_PICTURE);
+    FramePace {
+        show: on_time || stands_still || last_shown.is_none(),
+        decode_load: decode_load.after_frame(clock, on_time, !on_time && stands_still),
+    }
 }
 
 pub fn decode_first_frame_rgba(path: &Path, cap: u32) -> Result<RgbaImage> {
@@ -448,6 +547,8 @@ fn run_video_playback(
         sent_frames: 0,
         frame_duration: setup.frame_duration,
         duration,
+        last_shown: None,
+        decode_load: DecodeLoad::default(),
     };
 
     for (stream, packet) in input.packets() {
@@ -458,34 +559,28 @@ fn run_video_playback(
             continue;
         }
         setup.decoder.send_packet(&packet)?;
-        while let Some(frame) = receive_decoded_video_frame(&mut setup)? {
-            if !send_playback_frame(
-                playback_id,
-                &path,
-                frame.timestamp,
-                &controls,
-                event_sink,
-                &mut timeline,
-                || scale_color_frame(&mut setup, &frame.frame),
-            )? {
-                return Ok(());
-            }
+        if !play_decoded_frames(
+            playback_id,
+            &path,
+            &controls,
+            event_sink,
+            &mut setup,
+            &mut timeline,
+        )? {
+            return Ok(());
         }
     }
 
     setup.decoder.send_eof()?;
-    while let Some(frame) = receive_decoded_video_frame(&mut setup)? {
-        if !send_playback_frame(
-            playback_id,
-            &path,
-            frame.timestamp,
-            &controls,
-            event_sink,
-            &mut timeline,
-            || scale_color_frame(&mut setup, &frame.frame),
-        )? {
-            return Ok(());
-        }
+    if !play_decoded_frames(
+        playback_id,
+        &path,
+        &controls,
+        event_sink,
+        &mut setup,
+        &mut timeline,
+    )? {
+        return Ok(());
     }
 
     controls.stop.store(true, Ordering::SeqCst);
@@ -499,6 +594,32 @@ fn run_video_playback(
         error: None,
     });
     Ok(())
+}
+
+/// Play every frame the decoder has ready. `false` means playback stopped.
+fn play_decoded_frames(
+    playback_id: u64,
+    path: &Path,
+    controls: &Arc<PlaybackControls>,
+    event_sink: &PlaybackEventSink,
+    setup: &mut VideoSetup,
+    timeline: &mut PlaybackTimeline,
+) -> Result<bool> {
+    while let Some(frame) = receive_decoded_video_frame(setup)? {
+        if !send_playback_frame(
+            playback_id,
+            path,
+            frame.timestamp,
+            controls,
+            event_sink,
+            timeline,
+            || scale_color_frame(setup, &frame.frame),
+        )? {
+            return Ok(false);
+        }
+        setup.decoder.skip_frame(timeline.decode_load.discard());
+    }
+    Ok(true)
 }
 
 fn send_playback_frame(
@@ -539,8 +660,20 @@ fn send_playback_frame(
     if controls.stop.load(Ordering::SeqCst) {
         return Ok(false);
     }
-    let target = timeline.playback_start + timeline.paused_total + relative;
-    if timeline.sent_frames > 0 && Instant::now() > target + timeline.frame_duration {
+    let clock = timeline.clock();
+    let pace = pace_frame(
+        clock,
+        clock.saturating_sub(relative),
+        timeline.frame_duration,
+        timeline.last_shown,
+        timeline.decode_load,
+    );
+    // Without timestamps a frame's time comes from counting frames, which
+    // skipping some would break.
+    if timestamp.is_some() {
+        timeline.decode_load = pace.decode_load;
+    }
+    if !pace.show {
         return Ok(true);
     }
     let image = convert()?;
@@ -560,6 +693,7 @@ fn send_playback_frame(
         return Ok(false);
     }
     timeline.sent_frames += 1;
+    timeline.last_shown = Some(timeline.clock());
     Ok(true)
 }
 
@@ -1150,9 +1284,32 @@ mod tests {
         assert_eq!(playback_decode_threads(64), MAX_PLAYBACK_DECODE_THREADS);
     }
 
+    /// Every frame of a clip with its timestamp, in the order they come out.
+    fn decode_all(setup: &mut VideoSetup, path: &Path) -> Vec<(Option<Duration>, RgbaImage)> {
+        let mut input = format::input(path).unwrap();
+        let mut frames = Vec::new();
+        let mut receive = |setup: &mut VideoSetup| {
+            while let Some(frame) = receive_decoded_video_frame(setup).unwrap() {
+                let image = scale_video_frame(setup, &frame.frame).unwrap();
+                frames.push((frame.timestamp, image));
+            }
+        };
+        for (_, packet) in input.packets() {
+            setup.decoder.send_packet(&packet).unwrap();
+            receive(setup);
+        }
+        setup.decoder.send_eof().unwrap();
+        receive(setup);
+        frames
+    }
+
+    fn setup_for(path: &Path, purpose: DecodePurpose) -> VideoSetup {
+        ffmpeg::init().unwrap();
+        open_video_setup(&mut format::input(path).unwrap(), u32::MAX, purpose).unwrap()
+    }
+
     #[test]
     fn only_playback_decodes_with_threads_and_its_frames_are_unchanged() {
-        ffmpeg::init().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let path = test_clip(
             temp.path(),
@@ -1160,43 +1317,161 @@ mod tests {
             "testsrc2=s=64x48:r=25:d=1",
             &H264_B_FRAMES,
         );
-        let decode_all = |purpose| {
-            let mut input = format::input(&path).unwrap();
-            let mut setup = open_video_setup(&mut input, u32::MAX, purpose).unwrap();
-            // SAFETY: both contexts are valid for the duration of the reads.
-            let (threads, thread_type, default_type) = unsafe {
-                let context = setup.decoder.as_ptr();
-                let default = codec::context::Context::new();
-                (
-                    (*context).thread_count,
-                    (*context).thread_type,
-                    (*default.as_ptr()).thread_type,
-                )
-            };
-            assert_eq!(thread_type, default_type);
-            let mut frames = Vec::new();
-            for (_, packet) in input.packets() {
-                setup.decoder.send_packet(&packet).unwrap();
-                while let Some(frame) = receive_decoded_video_frame(&mut setup).unwrap() {
-                    let image = scale_video_frame(&mut setup, &frame.frame).unwrap();
-                    frames.push((frame.timestamp, image));
-                }
+        let mut single = setup_for(&path, DecodePurpose::FirstFrame);
+        let mut threaded = setup_for(&path, DecodePurpose::Playback);
+        let threading = |context: &codec::context::Context| {
+            // SAFETY: the context is valid for the duration of the read.
+            unsafe {
+                let context = context.as_ptr();
+                ((*context).thread_count as usize, (*context).thread_type)
             }
-            setup.decoder.send_eof().unwrap();
-            while let Some(frame) = receive_decoded_video_frame(&mut setup).unwrap() {
-                let image = scale_video_frame(&mut setup, &frame.frame).unwrap();
-                frames.push((frame.timestamp, image));
-            }
-            (threads as usize, frames)
         };
-
-        let (threads, single) = decode_all(DecodePurpose::FirstFrame);
-        assert_eq!(threads, 1);
-        let (threads, threaded) = decode_all(DecodePurpose::Playback);
+        let (_, default_type) = threading(&codec::context::Context::new());
         let available = thread::available_parallelism().map_or(1, NonZero::get);
-        assert_eq!(threads, playback_decode_threads(available));
-        assert_eq!(single.len(), 25);
-        assert!(single == threaded);
+
+        assert_eq!(threading(&single.decoder), (1, default_type));
+        assert_eq!(
+            threading(&threaded.decoder),
+            (playback_decode_threads(available), default_type)
+        );
+        let frames = decode_all(&mut single, &path);
+        assert_eq!(frames.len(), 25);
+        assert!(frames == decode_all(&mut threaded, &path));
+    }
+
+    #[test]
+    fn a_lighter_decode_load_leaves_the_remaining_frames_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = test_clip(
+            temp.path(),
+            "skip.mp4",
+            "testsrc2=s=64x48:r=25:d=1",
+            &H264_B_FRAMES,
+        );
+        let all = decode_all(&mut setup_for(&path, DecodePurpose::Playback), &path);
+        let mut setup = setup_for(&path, DecodePurpose::Playback);
+        let load = DecodeLoad {
+            skips_frames: true,
+            ..Default::default()
+        };
+        setup.decoder.skip_frame(load.discard());
+
+        let references = decode_all(&mut setup, &path);
+
+        assert!(!references.is_empty() && references.len() < all.len());
+        assert!(references.iter().all(|frame| all.contains(frame)));
+        assert!(references.is_sorted_by_key(|(timestamp, _)| *timestamp));
+    }
+
+    const FRAME: Duration = Duration::from_millis(16);
+
+    fn pace(clock: u64, lateness: u64, last_shown: u64, decode_load: DecodeLoad) -> FramePace {
+        pace_frame(
+            Duration::from_millis(clock),
+            Duration::from_millis(lateness),
+            FRAME,
+            Some(Duration::from_millis(last_shown)),
+            decode_load,
+        )
+    }
+
+    #[test]
+    fn overdue_frames_are_shown_only_when_the_picture_stands_still() {
+        let all = DecodeLoad::default();
+        let first = pace_frame(
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            FRAME,
+            None,
+            all,
+        );
+        assert!(first.show);
+        assert_eq!(first.decode_load, all);
+
+        assert!(pace(1000, 16, 990, all).show);
+        assert!(!pace(1000, 17, 990, all).show);
+        assert!(!pace(1000, 900, 901, all).show);
+        assert!(pace(1000, 900, 900, all).show);
+        // Low frame rates are apart by more than that without being late.
+        assert_eq!(pace(1000, 0, 500, all).decode_load, all);
+    }
+
+    #[test]
+    fn decoder_skips_frames_while_behind_and_until_playback_is_steady() {
+        let load = |skips_frames, since, wait| DecodeLoad {
+            skips_frames,
+            since: Duration::from_millis(since),
+            full_decode_wait: Duration::from_millis(wait),
+        };
+        let start = DecodeLoad::default();
+        // Dropping overdue frames is still enough.
+        assert_eq!(pace(1000, 50, 950, start).decode_load, start);
+
+        let behind = pace(1000, 50, 900, start).decode_load;
+        assert_eq!(behind, load(true, 1000, 250));
+        assert_eq!(
+            pace(1100, 50, 1090, behind).decode_load,
+            load(true, 1100, 250)
+        );
+        assert_eq!(pace(1249, 0, 1240, behind).decode_load, behind);
+        let retry = pace(1250, 0, 1240, behind).decode_load;
+        assert_eq!(retry, load(false, 1250, 250));
+
+        // The next wait is longer if that fails, up to a limit, and short
+        // again if all went well for a while.
+        assert_eq!(
+            pace(1500, 50, 1400, retry).decode_load,
+            load(true, 1500, 500)
+        );
+        assert_eq!(
+            pace(1500, 50, 1400, load(false, 1250, 4000)).decode_load,
+            load(true, 1500, 4000)
+        );
+        assert_eq!(
+            pace(11_250, 50, 11_150, load(false, 1250, 4000)).decode_load,
+            load(true, 11_250, 250)
+        );
+    }
+
+    #[test]
+    fn a_still_picture_gets_an_overdue_frame_and_lightens_only_timed_decodes() {
+        let handle = PlaybackHandle::test_handle(PathBuf::from("synthetic.mp4"), false);
+        let events = PlaybackEvents::default();
+        events.activate(handle.id());
+        let sink = PlaybackEventSink {
+            events: events.clone(),
+            request_repaint: Arc::new(|| {}),
+        };
+        for pts in [None, Some(Duration::from_millis(80))] {
+            let mut timeline = PlaybackTimeline {
+                start_at: Duration::ZERO,
+                playback_start: Instant::now() - Duration::from_secs(2),
+                paused_total: Duration::ZERO,
+                first_pts: Some(Duration::ZERO),
+                fallback_index: 1,
+                sent_frames: 1,
+                frame_duration: Duration::from_millis(40),
+                duration: None,
+                last_shown: Some(Duration::from_secs(1)),
+                decode_load: DecodeLoad::default(),
+            };
+            assert!(
+                send_playback_frame(
+                    handle.id(),
+                    handle.path(),
+                    pts,
+                    &handle.controls,
+                    &sink,
+                    &mut timeline,
+                    || Ok(egui::ColorImage::new([1, 1], egui::Color32::WHITE))
+                )
+                .unwrap()
+            );
+            assert_eq!(events.drain().len(), 1);
+            assert!(timeline.last_shown >= Some(Duration::from_secs(2)));
+            // Frame counting would lose track of time if some were skipped.
+            assert_eq!(timeline.decode_load.skips_frames, pts.is_some());
+        }
     }
 
     /// A frame of repeatable noise, so any misplaced pixel shows.
@@ -1225,7 +1500,6 @@ mod tests {
 
     #[test]
     fn frames_convert_to_the_same_pixels_as_through_an_rgba_image() {
-        ffmpeg::init().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let path = test_clip(
             temp.path(),
@@ -1233,8 +1507,7 @@ mod tests {
             "color=s=16x16:d=0.1",
             &["-c:v", "mpeg4"],
         );
-        let mut input = format::input(&path).unwrap();
-        let mut setup = open_video_setup(&mut input, u32::MAX, DecodePurpose::Playback).unwrap();
+        let mut setup = setup_for(&path, DecodePurpose::Playback);
         let mut check = |format, rotation, (width, height), (out_width, out_height)| {
             setup.rotation = rotation;
             setup.scaler = ScaleContext::get(
@@ -1426,6 +1699,8 @@ mod tests {
             sent_frames: 0,
             frame_duration: Duration::from_millis(40),
             duration: None,
+            last_shown: None,
+            decode_load: DecodeLoad::default(),
         };
         assert!(
             send_playback_frame(
@@ -1477,6 +1752,8 @@ mod tests {
             sent_frames: 0,
             frame_duration: Duration::from_millis(40),
             duration: None,
+            last_shown: None,
+            decode_load: DecodeLoad::default(),
         };
         assert!(
             send_playback_frame(

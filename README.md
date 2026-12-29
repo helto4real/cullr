@@ -291,8 +291,13 @@ at the size the preview will have.
 
 Decode results and new video frames request repaint when ready. Waiting for work
 does not continuously redraw the window. Video retains only the latest pending
-frame, with metadata and terminal status kept separately. Overdue frames are
-skipped before scaling and RGBA conversion, after required codec decoding.
+frame, with metadata and terminal status kept separately. Playback decodes with
+up to eight threads. Overdue frames are skipped before scaling and RGBA
+conversion, after required codec decoding, but the picture never stands still
+for more than about 100 ms while frames are being decoded. If playback still
+falls behind, the decoder leaves out frames that no other frame depends on until
+playback has been on time for a while: a quarter of a second at first, longer
+each time it falls behind again.
 
 VSync is disabled to avoid a presentation wait observed in NVIDIA EGL/Wayland
 when switching workspaces, including with paused video. Extended manual testing

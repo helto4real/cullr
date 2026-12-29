@@ -116,7 +116,10 @@ does not move or resize when it is replaced and panning carries on.
 Video playback uses a small bounded event channel. If rendering falls behind,
 superseded frames are dropped while terminal metadata, error, and ended events
 remain reliable. This keeps playback near the current timeline instead of
-building a backlog.
+building a backlog. If decoding falls behind, overdue frames are dropped before
+conversion, except for one about every 100 ms so the picture keeps moving, and
+the decoder skips non-reference frames until playback has been on time for a
+while.
 
 ## Browser state transitions
 
