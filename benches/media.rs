@@ -40,8 +40,8 @@
 //!
 //! Only cullr's public API is used, so this file also compiles against older
 //! revisions: copy it there along with the `[[bench]]` entry in `Cargo.toml`, and
-//! leave out what uses `DecodeSize::Shown` or `embedded_thumb` where that does not
-//! exist.
+//! leave out what uses `DecodeSize::Shown`, `embedded_thumb` or `Thumb` where that
+//! does not exist.
 
 use std::{
     collections::BTreeMap,
@@ -61,6 +61,7 @@ use cullr::{
     decode_size::DecodeSize,
     embedded_thumb,
     scanner::{ScanOptions, scan_directory},
+    thumb_store::Thumb,
     video::{PlaybackEvents, decode_first_frame, decode_first_frame_rgba, spawn_playback},
 };
 use eframe::egui::ColorImage;
@@ -259,6 +260,7 @@ fn run(args: Vec<String>) -> Result<bool> {
     bench.images();
     bench.thumbnails();
     bench.embedded_thumbs();
+    bench.stored_thumbnails();
     bench.first_frames();
     bench.playback();
     bench.scan();
@@ -438,6 +440,26 @@ impl Bench {
         };
         case("embedded/jpeg-12mp", Self::photo_with_thumb, true);
         case("embedded/jpeg-12mp-none", |b| b.file(&JPEG_12MP), false);
+    }
+
+    /// Compressing a thumbnail for the store in memory, and getting it back as a
+    /// texture instead of decoding the file.
+    fn stored_thumbnails(&mut self) {
+        for recipe in &THUMBNAILS {
+            let name = format!("stored/{}@{THUMB_CAP}", recipe.name);
+            self.case(&name, |bench| {
+                let image = decode_rgba_capped(&bench.file(recipe)?, THUMB_CAP)?;
+                let source_size = (image.width(), image.height());
+                let thumb = Thumb::pack(&image, source_size)?;
+                eprintln!("{name}: {} bytes", thumb.packed_len());
+
+                let samples = time_ms(|| Thumb::pack(&image, source_size))?;
+                bench.record(&format!("{name}/pack"), Unit::Milliseconds, samples);
+                let samples = time_ms(|| Ok(color_image(thumb.unpack()?)))?;
+                bench.record(&format!("{name}/unpack"), Unit::Milliseconds, samples);
+                Ok(())
+            });
+        }
     }
 
     fn first_frames(&mut self) {
