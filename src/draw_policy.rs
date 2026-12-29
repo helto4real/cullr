@@ -16,7 +16,8 @@ use crate::{
 
 /// Free VRAM cullr needs to return to the GPU: 700 MiB for its caches plus the
 /// window's buffers, on top of [`PRESSURE_ENTER_FREE_BYTES`]. With 1 GiB, its
-/// own caches would drive it out again.
+/// own caches would drive it out again. Half the VRAM is enough on a small card,
+/// which may never have that much free.
 const RETURN_FREE_BYTES: u64 = 1536 * 1024 * 1024;
 /// From here on the GPU counts as busy. Another program at full load reads
 /// 99-100 %, while cullr's own worst case, 4K60 video, reads 12-18 %.
@@ -88,6 +89,14 @@ impl GpuReading {
     fn telling_free_vram(self) -> Option<u64> {
         self.free_vram
             .filter(|_| self.total_vram >= Some(LAUNCH_MIN_TOTAL_BYTES))
+    }
+
+    /// Whether the VRAM speaks against returning to the GPU.
+    fn has_room_to_return(self) -> bool {
+        let enough = self
+            .total_vram
+            .map_or(RETURN_FREE_BYTES, |total| RETURN_FREE_BYTES.min(total / 2));
+        self.telling_free_vram().is_none_or(|free| free >= enough)
     }
 }
 
@@ -233,12 +242,11 @@ impl DrawPolicy {
     }
 
     fn observe_on_cpu(&mut self, reading: GpuReading, follows_last: bool, now: Instant) {
-        let free_vram = reading.telling_free_vram();
-        let is_calm = free_vram.is_none_or(|free| free >= RETURN_FREE_BYTES)
+        let is_calm = reading.has_room_to_return()
             && reading
                 .busy_percent
                 .is_none_or(|busy| busy <= BUSY_LEAVE_PERCENT);
-        let measured = free_vram.is_some() || reading.busy_percent.is_some();
+        let measured = reading.telling_free_vram().is_some() || reading.busy_percent.is_some();
         self.calm = is_calm.then(|| {
             self.calm
                 .filter(|calm| calm.measured == measured && (follows_last || !measured))
@@ -322,6 +330,14 @@ mod tests {
 
     fn free() -> GpuReading {
         reading(20_000, 10)
+    }
+
+    /// An idle 2 GiB card.
+    fn two_gib_card(free_mib: u64) -> GpuReading {
+        GpuReading {
+            total_vram: Some(2048 * MIB),
+            ..reading(free_mib, 0)
+        }
     }
 
     fn answering() -> GpuReading {
@@ -512,6 +528,16 @@ mod tests {
                 (
                     "a model that stays loaded",
                     &[FOCUS, Read(600.0, reading(return_mib - 1, 0))],
+                    &[],
+                ),
+                (
+                    "a small card with half its VRAM free",
+                    &[FOCUS, Read(60.0, two_gib_card(1024))],
+                    &[(10.0, GPU)],
+                ),
+                (
+                    "a small card with less than half its VRAM free",
+                    &[FOCUS, Read(600.0, two_gib_card(1023))],
                     &[],
                 ),
                 (
