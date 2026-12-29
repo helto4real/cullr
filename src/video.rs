@@ -771,6 +771,11 @@ fn open_video_setup(
         .unwrap_or_else(|| Duration::from_secs_f64(1.0 / 30.0));
     let rotation = stream_rotation(&stream);
     let decoder = open_video_decoder(&stream, purpose)?;
+    // A stream cut off from its headers can lack a format, and swscale aborts
+    // the process when asked to convert from none.
+    if decoder.format() == Pixel::None {
+        return Err(anyhow!("unknown video pixel format"));
+    }
     let (width, height) = capped_dimensions_with_aspect(
         decoder.width(),
         decoder.height(),
@@ -1361,6 +1366,28 @@ mod tests {
         assert!(!references.is_empty() && references.len() < all.len());
         assert!(references.iter().all(|frame| all.contains(frame)));
         assert!(references.is_sorted_by_key(|(timestamp, _)| *timestamp));
+    }
+
+    #[test]
+    fn a_stream_without_its_headers_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        test_clip(
+            temp.path(),
+            "cut%d.ts",
+            "testsrc2=s=64x48:r=25:d=0.5",
+            &[
+                "-c:v",
+                "mpeg2video",
+                "-f",
+                "segment",
+                "-segment_time",
+                "0.2",
+                "-break_non_keyframes",
+                "1",
+            ],
+        );
+        // The sequence header came with the first part's keyframe.
+        assert!(decode_first_frame_rgba(&temp.path().join("cut1.ts"), 64).is_err());
     }
 
     const FRAME: Duration = Duration::from_millis(16);
