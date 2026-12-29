@@ -41,7 +41,7 @@ use crate::{
         DecodedImage, decode_memory_limit, decode_rgba_cancellable,
         estimated_color_image_decode_bytes,
     },
-    decode_queue::DecodeQueue,
+    decode_queue::{DecodeQueue, Work},
     decode_size::{DecodeSize, Pane, capped_dimensions},
     delete,
     draw_controller::DrawController,
@@ -254,6 +254,8 @@ struct DecodeJob {
     /// the result arrives, so matching it to the view is usually O(1).
     index: usize,
     size: DecodeSize,
+    /// It is for a grid cell on screen, which is empty until then.
+    is_urgent: bool,
 }
 
 struct DecodeResult {
@@ -370,13 +372,16 @@ struct DecodeService {
 impl DecodeService {
     fn new(suspended: Arc<AtomicBool>) -> Self {
         let service = Self::without_workers();
-        for _ in 0..decode_worker_count(thread::available_parallelism().ok()) {
+        let threads = thread::available_parallelism().ok();
+        let any = std::iter::repeat_n(Work::Any, decode_worker_count(threads));
+        let urgent = std::iter::repeat_n(Work::Urgent, urgent_worker_count(threads));
+        for work in any.chain(urgent) {
             let queue = Arc::clone(&service.queue);
             let memory_budget = Arc::clone(&service.memory_budget);
             let suspended = Arc::clone(&suspended);
             let repaint = Arc::clone(&service.repaint);
             thread::spawn(move || {
-                while let Some(claim) = queue.take() {
+                while let Some(claim) = queue.take(work) {
                     let cancelled = || suspended.load(Ordering::Acquire) || claim.is_cancelled();
                     if cancelled() {
                         continue;
@@ -407,7 +412,9 @@ impl DecodeService {
 
     fn without_workers() -> Self {
         Self {
-            queue: Arc::new(DecodeQueue::new(DECODE_RESULT_CAPACITY)),
+            queue: Arc::new(DecodeQueue::new(DECODE_RESULT_CAPACITY, |job| {
+                job.is_urgent
+            })),
             submitted: None,
             memory_budget: DecodeMemoryBudget::new(decode_memory_limit()),
             repaint: Arc::new(Mutex::new(Arc::new(|| {}))),
@@ -458,14 +465,27 @@ fn catch_decode_panic(
     })
 }
 
-/// Decode is CPU-bound, so use every core but one, which stays free for the
-/// UI thread, the scan and video playback. Memory is bounded by the shared
-/// decode budget, not by the worker count; the upper bound only limits
-/// contention on very wide machines.
+/// The workers that take any job. Decode is CPU-bound, so use every core but
+/// one, which stays free for the UI thread, the scan and video playback. Memory
+/// is bounded by the shared decode budget, not by the worker count. The upper
+/// bound leaves the rest of a wide machine to other programs, since these
+/// workers also decode what may never be looked at.
 fn decode_worker_count(available: Option<NonZeroUsize>) -> usize {
     available
         .map(|count| count.get().saturating_sub(1).clamp(2, 12))
         .unwrap_or(2)
+}
+
+/// The workers added for the grid cells on screen, which use the cores that
+/// [`decode_worker_count`] leaves alone. The user is waiting for those cells,
+/// and 22 threads decode thumbnails half as fast again as 12.
+fn urgent_worker_count(available: Option<NonZeroUsize>) -> usize {
+    available.map_or(0, |count| {
+        count
+            .get()
+            .saturating_sub(1)
+            .saturating_sub(decode_worker_count(available))
+    })
 }
 
 /// Whether two entries describe the same scanned file on disk.
@@ -2295,9 +2315,12 @@ impl GuiApp {
         {
             return Vec::new();
         }
-        let (variant, indices) = match self.state.mode {
-            ViewMode::Preview => (self.preview_variant(), self.wanted_previews()),
-            ViewMode::Grid | ViewMode::DeleteQueueGrid => (Variant::Thumb, self.wanted_cells()),
+        let (variant, indices, visible) = match self.state.mode {
+            ViewMode::Preview => (self.preview_variant(), self.wanted_previews(), 0),
+            ViewMode::Grid | ViewMode::DeleteQueueGrid => {
+                let (cells, visible) = self.wanted_cells();
+                (Variant::Thumb, cells, visible)
+            }
         };
         // The thumbnails on screen must all fit in the cache, or they would
         // evict each other and be decoded again in every frame.
@@ -2313,7 +2336,7 @@ impl GuiApp {
         // Least important first, so cached textures end up most recently used
         // in order of importance: the cache then evicts what is no longer
         // wanted first and the shown preview last.
-        for index in indices.into_iter().rev() {
+        for (position, index) in indices.into_iter().enumerate().rev() {
             let Some(entry) = self.state.entries.get(index) else {
                 continue;
             };
@@ -2323,7 +2346,12 @@ impl GuiApp {
                 .get(&key)
                 .is_some_and(|cached| !is_settled || cached.is_enough(size));
             if !will_do && !self.failed.contains_key(&key) && !self.vram_failed.contains_key(&key) {
-                wanted.push((key, DecodeJob { index, size }));
+                let job = DecodeJob {
+                    index,
+                    size,
+                    is_urgent: position < visible,
+                };
+                wanted.push((key, job));
             }
         }
         wanted.reverse();
@@ -2356,22 +2384,28 @@ impl GuiApp {
         wanted
     }
 
-    /// The visible cells, then the rows around them unless VRAM is short.
-    fn wanted_cells(&self) -> Vec<usize> {
+    /// The visible cells, then the rows around them unless VRAM is short. Also
+    /// returns how many of them are visible.
+    fn wanted_cells(&self) -> (Vec<usize>, usize) {
         let slots = self.grid_slots();
-        grid_decode_order(
+        let cols = self.grid_cols.max(1);
+        let rows = &self.last_visible_rows;
+        let end = (rows.end * cols).min(slots.len());
+        let visible = end.saturating_sub(rows.start * cols);
+        let cells = grid_decode_order(
             self.last_visible_rows.clone(),
             if self.vram_pressure {
                 0
             } else {
                 GRID_PREFETCH_ROWS
             },
-            self.grid_cols.max(1),
+            cols,
             slots.len(),
             self.grid_scrolling_down,
         )
         .filter_map(|slot| slots.get(slot))
-        .collect()
+        .collect();
+        (cells, visible)
     }
 
     /// Which entry each grid cell shows. The library grid shows every entry
@@ -6335,7 +6369,7 @@ mod tests {
                 let budget = DecodeMemoryBudget::new(decode_memory_limit());
                 let decode = |variant: Variant, size: DecodeSize| {
                     let key = TexKey::for_entry(&entry, variant, 0);
-                    let job = DecodeJob { index: 0, size };
+                    let job = DecodeJob { size, ..WHOLE };
                     let result = run_decode(&key, &job, &budget, &|| false).unwrap();
                     (key, result.picture.unwrap(), size)
                 };
@@ -6892,8 +6926,8 @@ mod tests {
             let key = TexKey::for_entry(&entry, variant, 0);
             let cap = variant.decode_cap(2048);
             let job = DecodeJob {
-                index: 0,
                 size: DecodeSize::Capped(cap),
+                ..WHOLE
             };
 
             let picture = run_decode(&key, &job, &budget, &|| false)
@@ -7185,6 +7219,48 @@ mod tests {
         assert_eq!(count(8), 7);
         assert_eq!(count(64), 12);
         assert_eq!(decode_worker_count(None), 2);
+    }
+
+    #[test]
+    fn cells_on_screen_get_the_cores_the_other_workers_leave_alone() {
+        for cores in 1..100 {
+            let cores = NonZeroUsize::new(cores);
+            let all = decode_worker_count(cores) + urgent_worker_count(cores);
+            assert_eq!(all, (cores.unwrap().get() - 1).max(2));
+        }
+        assert_eq!(urgent_worker_count(None), 0);
+    }
+
+    #[test]
+    fn only_the_cells_on_screen_are_urgent() {
+        let (mut app, queue, ctx) = many_images_app(400, 0, ViewMode::Grid);
+        let urgent = |app: &mut GuiApp| {
+            frame_output(app, &ctx, true, 0.0);
+            let pending = queue.pending();
+            let urgent = pending.iter().filter(|(_, job)| job.is_urgent);
+            let urgent: Vec<_> = urgent.map(|(_, job)| job.index).collect();
+            assert!(urgent.len() < pending.len(), "others are asked for too");
+            urgent
+        };
+
+        let visible = |app: &GuiApp| {
+            let rows = &app.last_visible_rows;
+            (rows.start * app.grid_cols..rows.end * app.grid_cols).collect::<Vec<_>>()
+        };
+        assert_eq!(urgent(&mut app), visible(&app));
+        // The last row is not full, and only what is missing is asked for.
+        app.state.entries.truncate(399);
+        app.set_current_index(398);
+        app.scroll_to_current = true;
+        let mut expected = {
+            urgent(&mut app);
+            visible(&app)
+        };
+        expected.retain(|index| *index < 399);
+        assert_eq!(urgent(&mut app), expected);
+
+        app.state.mode = ViewMode::Preview;
+        assert!(urgent(&mut app).is_empty());
     }
 
     #[test]
@@ -7595,6 +7671,7 @@ mod tests {
     const WHOLE: DecodeJob = DecodeJob {
         index: 0,
         size: DecodeSize::Capped(u32::MAX),
+        is_urgent: false,
     };
 
     fn cached(handle: egui::TextureHandle, source_size: (u32, u32)) -> CachedTexture {

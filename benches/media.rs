@@ -378,12 +378,18 @@ impl Bench {
     }
 
     fn thumbnails(&mut self) {
-        // The size of the app's worker pool. It is part of the name because
-        // results from different pools must not be compared.
-        let workers = thread::available_parallelism()
-            .map(|count| count.get().saturating_sub(1).clamp(2, 12))
-            .unwrap_or(2);
-        for recipe in &THUMBNAILS {
+        // The sizes of the app's worker pool: for the rows around the screen, and
+        // with the workers that only help with the cells on screen. They are part
+        // of the name because results from different pools must not be compared.
+        let available = thread::available_parallelism().map_or(1, |count| count.get());
+        let ahead = available.saturating_sub(1).clamp(2, 12);
+        let on_screen = available.saturating_sub(1).max(2);
+        let mut pools = vec![ahead, on_screen];
+        pools.dedup();
+        for (recipe, workers) in THUMBNAILS
+            .iter()
+            .flat_map(|recipe| pools.iter().map(move |workers| (recipe, *workers)))
+        {
             let name = format!("thumbs/{}@{THUMB_CAP}/{workers}-threads", recipe.name);
             self.case(&name, |bench| {
                 let files = bench.file_set(recipe)?;

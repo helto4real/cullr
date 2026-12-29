@@ -8,6 +8,10 @@
 //! A key is in one place at a time: pending, being decoded, or decoded and
 //! waiting for the UI. `submit` leaves the last two alone, so nothing is
 //! decoded twice however often it is asked for.
+//!
+//! Some jobs are urgent: the user is looking at the place their result goes.
+//! There may be workers that take only those, so that a machine is used to the
+//! full while somebody waits, and not otherwise.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -18,10 +22,21 @@ use std::{
     },
 };
 
+/// Which jobs a worker takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Work {
+    Any,
+    Urgent,
+}
+
 pub(crate) struct DecodeQueue<K, J, R> {
     state: Mutex<State<K, J, R>>,
     /// Signalled when an idle worker may have something to take.
     ready: Condvar,
+    /// The same for workers that take only urgent jobs. They sleep through
+    /// everything else.
+    urgent_ready: Condvar,
+    is_urgent: fn(&J) -> bool,
     /// Bumped by `cancel`. Changes only while `state` is locked; a running
     /// decode reads it without the lock to notice that it was cancelled.
     epoch: AtomicU64,
@@ -44,7 +59,7 @@ impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
     /// Workers stop taking jobs while `result_capacity` results wait for the
     /// UI, which bounds the decoded images in memory to those plus one per
     /// worker.
-    pub(crate) fn new(result_capacity: usize) -> Self {
+    pub(crate) fn new(result_capacity: usize, is_urgent: fn(&J) -> bool) -> Self {
         Self {
             state: Mutex::new(State {
                 pending: VecDeque::new(),
@@ -54,6 +69,8 @@ impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
                 closed: false,
             }),
             ready: Condvar::new(),
+            urgent_ready: Condvar::new(),
+            is_urgent,
             epoch: AtomicU64::new(0),
             result_capacity,
         }
@@ -74,9 +91,7 @@ impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
                 .filter(|(key, _)| !awaited.contains(key))
                 .cloned(),
         );
-        if !pending.is_empty() {
-            self.ready.notify_all();
-        }
+        self.wake_workers(&state);
     }
 
     /// Drop everything pending and every waiting result, and make running
@@ -97,26 +112,39 @@ impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
         self.cancel();
         self.lock().closed = true;
         self.ready.notify_all();
+        self.urgent_ready.notify_all();
     }
 
-    /// Wait for the most important job, or `None` once the queue is closed.
-    pub(crate) fn take(&self) -> Option<Claim<'_, K, J, R>> {
+    /// Wait for the most important job among `work`, or `None` once the queue
+    /// is closed.
+    pub(crate) fn take(&self, work: Work) -> Option<Claim<'_, K, J, R>> {
+        let ready = match work {
+            Work::Any => &self.ready,
+            Work::Urgent => &self.urgent_ready,
+        };
         let mut state = self.lock();
         loop {
             if state.closed {
                 return None;
             }
-            if let Some(claim) = self.claim(&mut state) {
+            if let Some(claim) = self.claim(&mut state, work) {
                 return Some(claim);
             }
-            state = self
-                .ready
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = ready.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
-    fn claim(&self, state: &mut State<K, J, R>) -> Option<Claim<'_, K, J, R>> {
+    /// Wake the workers that may have something to take.
+    fn wake_workers(&self, state: &State<K, J, R>) {
+        if !state.pending.is_empty() {
+            self.ready.notify_all();
+        }
+        if state.pending.iter().any(|(_, job)| (self.is_urgent)(job)) {
+            self.urgent_ready.notify_all();
+        }
+    }
+
+    fn claim(&self, state: &mut State<K, J, R>, work: Work) -> Option<Claim<'_, K, J, R>> {
         // Waiting here, not when delivering, leaves every finished result
         // where the UI can pick the one it needs first.
         if state.results.len() >= self.result_capacity {
@@ -124,10 +152,9 @@ impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
         }
         // A pending key can still be running only if that decode was
         // cancelled; it becomes available as soon as the decode has stopped.
-        let index = state
-            .pending
-            .iter()
-            .position(|(key, _)| !state.running.contains(key))?;
+        let index = state.pending.iter().position(|(key, job)| {
+            (work == Work::Any || (self.is_urgent)(job)) && !state.running.contains(key)
+        })?;
         let (key, job) = state.pending.remove(index)?;
         state.running.insert(key.clone());
         state.awaited.insert(key.clone());
@@ -152,7 +179,7 @@ impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
         let (key, result) = state.results.remove(index)?;
         state.awaited.remove(&key);
         if was_full {
-            self.ready.notify_all();
+            self.wake_workers(&state);
         }
         Some((key, result))
     }
@@ -198,9 +225,7 @@ impl<K: Clone + Eq + Hash, J: Clone, R> Drop for Claim<'_, K, J, R> {
     fn drop(&mut self) {
         let mut state = self.queue.lock();
         state.running.remove(&self.key);
-        if !state.pending.is_empty() {
-            self.queue.ready.notify_all();
-        }
+        self.queue.wake_workers(&state);
     }
 }
 
@@ -209,7 +234,12 @@ impl<K: Clone + Eq + Hash, J: Clone, R> Drop for Claim<'_, K, J, R> {
 impl<K: Clone + Eq + Hash, J: Clone, R> DecodeQueue<K, J, R> {
     /// `take` without waiting.
     pub(crate) fn try_take(&self) -> Option<Claim<'_, K, J, R>> {
-        self.claim(&mut self.lock())
+        self.claim(&mut self.lock(), Work::Any)
+    }
+
+    /// `take` without waiting, by a worker for urgent jobs.
+    pub(crate) fn try_take_urgent(&self) -> Option<Claim<'_, K, J, R>> {
+        self.claim(&mut self.lock(), Work::Urgent)
     }
 
     /// Deliver `key`'s result as if a worker had taken and finished it.
@@ -239,7 +269,14 @@ mod tests {
     type Queue = DecodeQueue<&'static str, u32, String>;
 
     fn queue() -> Queue {
-        DecodeQueue::new(2)
+        DecodeQueue::new(2, is_urgent)
+    }
+
+    /// The jobs here are numbers; these stand for urgent ones.
+    const URGENT: u32 = 100;
+
+    fn is_urgent(job: &u32) -> bool {
+        *job >= URGENT
     }
 
     fn submit(queue: &Queue, keys: &[&'static str]) {
@@ -282,6 +319,26 @@ mod tests {
             .collect();
 
         assert_eq!(order, ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn a_worker_for_urgent_jobs_takes_nothing_else() {
+        let queue = DecodeQueue::<&str, u32, String>::new(8, is_urgent);
+        queue.submit(&[("a", URGENT), ("b", 0), ("c", URGENT), ("d", 0)]);
+
+        // The most important ones first, as for any worker.
+        let first = queue.try_take_urgent().unwrap();
+        assert_eq!(first.key, "a");
+        let second = queue.try_take_urgent().unwrap();
+        assert_eq!(second.key, "c");
+        assert!(queue.try_take_urgent().is_none());
+        assert_eq!(pending(&queue), ["b", "d"]);
+
+        // What was urgent may no longer be, and the other way round.
+        queue.submit(&[("d", URGENT), ("b", 0)]);
+        assert_eq!(queue.try_take_urgent().unwrap().key, "d");
+        assert!(queue.try_take_urgent().is_none());
+        assert_eq!(queue.try_take().unwrap().key, "b");
     }
 
     #[test]
@@ -399,22 +456,22 @@ mod tests {
     /// random.
     #[test]
     fn waiting_workers_wake_for_work_room_and_close() {
-        let queue = Arc::new(DecodeQueue::<&str, u32, String>::new(1));
-        let worker = |queue: &Arc<Queue>| {
+        let queue = Arc::new(DecodeQueue::<&str, u32, String>::new(1, is_urgent));
+        let worker = |queue: &Arc<Queue>, work: Work| {
             let queue = Arc::clone(queue);
             thread::spawn(move || {
-                let claim = queue.take()?;
+                let claim = queue.take(work)?;
                 let key = claim.key;
                 claim.finish(String::new());
                 Some(key)
             })
         };
 
-        let waiting = worker(&queue);
+        let waiting = worker(&queue, Work::Any);
         submit(&queue, &["a", "b"]);
         assert_eq!(waiting.join().unwrap(), Some("a"));
 
-        let waiting = worker(&queue);
+        let waiting = worker(&queue, Work::Any);
         assert_eq!(next(&queue), Some("a"), "makes room for the next result");
         assert_eq!(waiting.join().unwrap(), Some("b"));
         assert_eq!(next(&queue), Some("b"));
@@ -423,13 +480,23 @@ mod tests {
         let stopping = queue.try_take().unwrap();
         queue.cancel();
         submit(&queue, &["c"]);
-        let waiting = worker(&queue);
+        let waiting = worker(&queue, Work::Any);
         drop(stopping);
         assert_eq!(waiting.join().unwrap(), Some("c"));
         assert_eq!(next(&queue), Some("c"));
 
-        let waiting = worker(&queue);
+        // A worker for urgent jobs sleeps through others.
+        let waiting = worker(&queue, Work::Urgent);
+        queue.submit(&[("d", 0)]);
+        queue.submit(&[("d", 0), ("e", URGENT)]);
+        assert_eq!(waiting.join().unwrap(), Some("e"));
+        assert_eq!(next(&queue), Some("e"));
+
+        let waiting = worker(&queue, Work::Urgent);
+        queue.submit(&[]);
+        let idle = worker(&queue, Work::Any);
         queue.close();
         assert_eq!(waiting.join().unwrap(), None);
+        assert_eq!(idle.join().unwrap(), None);
     }
 }
