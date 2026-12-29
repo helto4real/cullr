@@ -40,12 +40,14 @@
 //!
 //! Only cullr's public API is used, so this file also compiles against older
 //! revisions: copy it there along with the `[[bench]]` entry in `Cargo.toml`, and
-//! leave out what uses `DecodeSize::Shown` where that does not exist.
+//! leave out what uses `DecodeSize::Shown` or `embedded_thumb` where that does not
+//! exist.
 
 use std::{
     collections::BTreeMap,
     env, fs,
     hint::black_box,
+    io::Cursor,
     path::{Path, PathBuf},
     process::{self, Command, ExitCode, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
@@ -57,10 +59,12 @@ use anyhow::{Context, Result, bail, ensure};
 use cullr::{
     decode::{decode_rgba, decode_rgba_capped},
     decode_size::DecodeSize,
+    embedded_thumb,
     scanner::{ScanOptions, scan_directory},
     video::{PlaybackEvents, decode_first_frame, decode_first_frame_rgba, spawn_playback},
 };
 use eframe::egui::ColorImage;
+use exif::{Field, In, Tag, Value, experimental::Writer};
 use image::RgbaImage;
 
 const USAGE: &str = "usage: cargo bench --bench media -- [--save NAME] [--compare NAME] [FILTER]...
@@ -138,6 +142,12 @@ const PNG_2048: Recipe = Recipe {
     size: "2048x2048",
     pixel_format: "rgb24",
     encoder: PNG,
+};
+/// What cameras embed in the EXIF data of a photo.
+const EMBEDDED_THUMB: Recipe = Recipe {
+    name: "jpeg-160x120",
+    size: "160x120",
+    ..JPEG_12MP
 };
 const IMAGES: [Recipe; 5] = [
     JPEG_12MP,
@@ -248,6 +258,7 @@ fn run(args: Vec<String>) -> Result<bool> {
     bench.print_header();
     bench.images();
     bench.thumbnails();
+    bench.embedded_thumbs();
     bench.first_frames();
     bench.playback();
     bench.scan();
@@ -283,6 +294,7 @@ fn result_name(arg: Option<String>) -> Result<String> {
 #[derive(Clone, Copy, PartialEq)]
 enum Unit {
     Milliseconds,
+    Microseconds,
     FilesPerSecond,
     FramesPerSecond,
 }
@@ -291,6 +303,7 @@ impl Unit {
     fn label(self) -> &'static str {
         match self {
             Self::Milliseconds => "ms, lower is better",
+            Self::Microseconds => "µs, lower is better",
             Self::FilesPerSecond => "files/s, higher is better",
             Self::FramesPerSecond => "frames/s, higher is better",
         }
@@ -399,6 +412,26 @@ impl Bench {
                 Ok(())
             });
         }
+    }
+
+    /// Reading the thumbnail in a photo's EXIF data, or finding that there is
+    /// none.
+    fn embedded_thumbs(&mut self) {
+        let mut case = |name: &str, file: fn(&Self) -> Result<PathBuf>, exists: bool| {
+            self.case(name, |bench| {
+                let path = file(bench)?;
+                let samples = time_ms(|| {
+                    let thumb = embedded_thumb::read(&path);
+                    ensure!(thumb.is_some() == exists, "expected a thumbnail: {exists}");
+                    Ok(thumb.map(|thumb| color_image(thumb.image)))
+                })?;
+                let samples = samples.iter().map(|ms| ms * 1000.0).collect();
+                bench.record(name, Unit::Microseconds, samples);
+                Ok(())
+            });
+        };
+        case("embedded/jpeg-12mp", Self::photo_with_thumb, true);
+        case("embedded/jpeg-12mp-none", |b| b.file(&JPEG_12MP), false);
     }
 
     fn first_frames(&mut self) {
@@ -520,7 +553,7 @@ impl Bench {
             } else {
                 samples[middle]
             },
-            best: if unit == Unit::Milliseconds {
+            best: if matches!(unit, Unit::Milliseconds | Unit::Microseconds) {
                 samples[0]
             } else {
                 samples[samples.len() - 1]
@@ -595,6 +628,33 @@ impl Bench {
         self.cached("jpeg-12mp-portrait.jpg", |output| {
             let mut jpeg = fs::read(landscape)?;
             jpeg.splice(2..2, EXIF.iter().copied());
+            Ok(fs::write(output, jpeg)?)
+        })
+    }
+
+    /// A photo with a thumbnail in its EXIF data.
+    fn photo_with_thumb(&self) -> Result<PathBuf> {
+        let (photo, thumb) = (self.file(&JPEG_12MP)?, self.file(&EMBEDDED_THUMB)?);
+        self.cached("jpeg-12mp-thumb.jpg", |output| {
+            let thumb = fs::read(thumb)?;
+            // The writer wants at least one field about the photo itself.
+            let upright = Field {
+                tag: Tag::Orientation,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![1]),
+            };
+            let mut writer = Writer::new();
+            writer.push_field(&upright);
+            writer.set_jpeg(&thumb, In::THUMBNAIL);
+            let mut tiff = Cursor::new(Vec::new());
+            writer.write(&mut tiff, false)?;
+            let exif = [b"Exif\0\0", tiff.get_ref().as_slice()].concat();
+
+            let mut segment = vec![0xFF, 0xE1];
+            segment.extend_from_slice(&u16::try_from(exif.len() + 2)?.to_be_bytes());
+            segment.extend_from_slice(&exif);
+            let mut jpeg = fs::read(photo)?;
+            jpeg.splice(2..2, segment);
             Ok(fs::write(output, jpeg)?)
         })
     }
