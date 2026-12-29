@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use exif::{In, Reader, Tag, Value};
-use image::ImageReader;
+use image::{ImageReader, metadata::Orientation};
 use time::{PrimitiveDateTime, macros::format_description};
 
 use crate::state::MediaEntry;
@@ -87,19 +87,16 @@ fn read_image_dimensions(path: &Path) -> Result<(u32, u32)> {
 }
 
 pub fn apply_orientation(
-    image: image::DynamicImage,
+    mut image: image::DynamicImage,
     orientation: Option<u16>,
 ) -> image::DynamicImage {
-    match orientation.unwrap_or(1) {
-        2 => image.fliph(),
-        3 => image.rotate180(),
-        4 => image.flipv(),
-        5 => image.rotate90().fliph(),
-        6 => image.rotate90(),
-        7 => image.rotate270().fliph(),
-        8 => image.rotate270(),
-        _ => image,
+    if let Some(orientation) = orientation
+        .and_then(|value| u8::try_from(value).ok())
+        .and_then(Orientation::from_exif)
+    {
+        image.apply_orientation(orientation);
     }
+    image
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -205,12 +205,7 @@ fn decode_rgba_capped_with_limit(
     if cancelled() {
         return Ok(None);
     }
-    let Some(SourceImage {
-        mut image,
-        pending_orientation,
-        size: source_size,
-    }) = decode_at_most(path, cap, cap, orientation, limit, cancelled)?
-    else {
+    let Some(SourceImage { mut image, size }) = decode_source(path, cap, limit, cancelled)? else {
         return Ok(None);
     };
     if cap != u32::MAX && (image.width() > cap || image.height() > cap) {
@@ -221,31 +216,30 @@ fn decode_rgba_capped_with_limit(
     }
     // The cap is square, so orienting after the resize gives the same image
     // while rotating far fewer pixels.
-    image = apply_orientation(image, pending_orientation);
+    let image = apply_orientation(image, orientation);
     if cancelled() {
         return Ok(None);
     }
-    let image = image.to_rgba8();
-    Ok((!cancelled()).then_some(DecodedImage { image, source_size }))
+    let decoded = DecodedImage {
+        image: image.to_rgba8(),
+        source_size: oriented_size(size, orientation),
+    };
+    Ok((!cancelled()).then_some(decoded))
 }
 
+/// An image as stored, not oriented yet.
 #[derive(Debug)]
 struct SourceImage {
     image: DynamicImage,
-    /// The orientation still to be applied: none for a JPEG, which is
-    /// oriented while it is decoded.
-    pending_orientation: Option<u16>,
-    /// Full size once oriented, however far the JPEG decode scaled it down.
+    /// Full size, however far the JPEG decode scaled the image down.
     size: (u32, u32),
 }
 
-/// Decode to an image no smaller than `max_width`x`max_height` while doing as
-/// little work as possible (scaled JPEG decode when applicable).
-fn decode_at_most(
+/// Decode to an image no smaller than its size at `cap` while doing as little
+/// work as possible (scaled JPEG decode when applicable).
+fn decode_source(
     path: &Path,
-    max_width: u32,
-    max_height: u32,
-    orientation: Option<u16>,
+    cap: u32,
     limit: usize,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<SourceImage>> {
@@ -263,7 +257,7 @@ fn decode_at_most(
     reader.limits(limits);
 
     if matches!(reader.format(), Some(ImageFormat::Jpeg)) {
-        match decode_jpeg_scaled(path, max_width, max_height, orientation, limit, cancelled) {
+        match decode_jpeg_scaled(path, cap, limit, cancelled) {
             Ok(Some(image)) => return Ok(Some(image)),
             Ok(None) => return Ok(None),
             Err(error) => {
@@ -288,21 +282,13 @@ fn decode_at_most(
     if cancelled() {
         return Ok(None);
     }
-    let size = oriented_size(image.width(), image.height(), orientation);
-    Ok(Some(SourceImage {
-        image,
-        pending_orientation: orientation,
-        size,
-    }))
+    let size = (image.width(), image.height());
+    Ok(Some(SourceImage { image, size }))
 }
 
 /// EXIF orientations 5..=8 rotate the image by 90°, swapping its display axes.
-fn swaps_axes(orientation: Option<u16>) -> bool {
-    matches!(orientation, Some(5..=8))
-}
-
-fn oriented_size(width: u32, height: u32, orientation: Option<u16>) -> (u32, u32) {
-    if swaps_axes(orientation) {
+fn oriented_size((width, height): (u32, u32), orientation: Option<u16>) -> (u32, u32) {
+    if matches!(orientation, Some(5..=8)) {
         (height, width)
     } else {
         (width, height)
@@ -311,9 +297,7 @@ fn oriented_size(width: u32, height: u32, orientation: Option<u16>) -> (u32, u32
 
 fn decode_jpeg_scaled(
     path: &Path,
-    max_width: u32,
-    max_height: u32,
-    orientation: Option<u16>,
+    cap: u32,
     limit: usize,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<SourceImage>> {
@@ -330,18 +314,8 @@ fn decode_jpeg_scaled(
         .read_header(&data)
         .map_err(|error| anyhow!("turbojpeg header read failed: {error}"))?;
 
-    // A 90° EXIF rotation swaps which source axis maps to the displayed width.
-    let (source_max_width, source_max_height) = if swaps_axes(orientation) {
-        (max_height, max_width)
-    } else {
-        (max_width, max_height)
-    };
-    let (target_width, target_height) = contained_dimensions(
-        header.width,
-        header.height,
-        source_max_width,
-        source_max_height,
-    );
+    let size = (header.width as u32, header.height as u32);
+    let (target_width, target_height) = capped_dimensions(size, cap);
     let factor = pick_scaling_factor(header.width, header.height, target_width, target_height);
     decompressor
         .set_scaling_factor(factor)
@@ -375,9 +349,8 @@ fn decode_jpeg_scaled(
         return Ok(None);
     }
     Ok(Some(SourceImage {
-        image: apply_orientation(DynamicImage::ImageRgba8(rgba), orientation),
-        pending_orientation: None,
-        size: oriented_size(header.width as u32, header.height as u32, orientation),
+        image: DynamicImage::ImageRgba8(rgba),
+        size,
     }))
 }
 
@@ -497,6 +470,36 @@ mod tests {
     }
 
     #[test]
+    fn jpegs_are_shown_upright_for_every_orientation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.jpg");
+        // Uncapped, resized from a full decode, resized from half the size and
+        // decoded straight to the cap.
+        for cap in [u32::MAX, 300, 150, 200] {
+            write_jpeg(&path, 400, 240);
+            let stored = DynamicImage::ImageRgba8(decode_rgba_capped(&path, cap).unwrap());
+            for orientation in 1..=8 {
+                write_jpeg(&path, 400, 240);
+                set_exif_orientation(&path, orientation);
+
+                let shown = decode_rgba_capped(&path, cap).unwrap();
+
+                let expected = match orientation {
+                    1 => stored.clone(),
+                    2 => stored.fliph(),
+                    3 => stored.rotate180(),
+                    4 => stored.flipv(),
+                    5 => stored.rotate90().fliph(),
+                    6 => stored.rotate90(),
+                    7 => stored.rotate270().fliph(),
+                    _ => stored.rotate270(),
+                };
+                assert!(shown == expected.to_rgba8(), "{orientation} at {cap}");
+            }
+        }
+    }
+
+    #[test]
     fn jpeg_safety_limit_is_a_terminal_decode_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("large.jpg");
@@ -504,8 +507,7 @@ mod tests {
 
         // The scaled JPEG buffer exceeds the limit; the decode must not fall
         // back to the image crate, which would allocate the same buffer.
-        let error =
-            decode_at_most(&path, u32::MAX, u32::MAX, None, 64 * 1024, &|| false).unwrap_err();
+        let error = decode_source(&path, u32::MAX, 64 * 1024, &|| false).unwrap_err();
 
         assert!(error.downcast_ref::<DecodeSafetyLimit>().is_some());
     }
@@ -516,8 +518,7 @@ mod tests {
         let path = dir.path().join("large.png");
         image::RgbImage::new(256, 256).save(&path).unwrap();
 
-        let error =
-            decode_at_most(&path, u32::MAX, u32::MAX, None, 64 * 1024, &|| false).unwrap_err();
+        let error = decode_source(&path, u32::MAX, 64 * 1024, &|| false).unwrap_err();
 
         assert!(error.chain().any(|cause| matches!(
             cause.downcast_ref::<image::ImageError>(),
@@ -587,7 +588,7 @@ mod tests {
                 for (path, source_size, tolerance) in [
                     (
                         &jpeg,
-                        oriented_size(width, height, Some(orientation.into())),
+                        oriented_size((width, height), Some(orientation.into())),
                         1,
                     ),
                     (&png, (width, height), 0),
