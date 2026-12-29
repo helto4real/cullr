@@ -70,7 +70,8 @@ Usage: cullr [OPTIONS] [PATH]...
 | `--dry-run-delete` | Exercise the delete flow without deleting files. |
 | `--hidden` | Include hidden files and directories. |
 | `--auto-next` | Automatically advance to the next video when playback ends. |
-| `--no-gpu` | Always draw the window on the CPU, so `cullr` uses no VRAM. Linux only; see [Running Without the GPU](#running-without-the-gpu). |
+| `--render <RENDER>` | What draws the window: `auto`, `gpu`, or `cpu`. Defaults to `auto`, which uses the GPU unless it is full or unusable. `gpu` never leaves the GPU, and `cpu` uses no VRAM (Linux only); see [Running Without the GPU](#running-without-the-gpu). |
+| `--no-gpu` | Short for `--render cpu`. Cannot be combined with `--render gpu`. |
 
 If no path or directory is supplied, `cullr` opens the current working
 directory. If multiple paths are supplied, they must all be files.

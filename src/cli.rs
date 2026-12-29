@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, Parser, ValueEnum, error::ErrorKind};
 
 use crate::state::{MediaMode, SortMode};
 
@@ -45,10 +45,22 @@ pub struct Cli {
     #[arg(long)]
     pub auto_next: bool,
 
-    /// Always draw the window on the CPU, so cullr uses no VRAM (Linux, needs Mesa).
-    /// Without it, cullr does so only if the GPU is full or unusable at launch.
+    /// What draws the window. `auto` uses the GPU unless it is full or unusable;
+    /// `cpu` uses no VRAM (Linux, needs Mesa).
+    #[arg(long, value_enum, default_value_t = RenderMode::Auto)]
+    pub render: RenderMode,
+
+    /// Short for `--render cpu`.
     #[arg(long)]
     pub no_gpu: bool,
+}
+
+/// What may draw the window.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum RenderMode {
+    Auto,
+    Gpu,
+    Cpu,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -83,6 +95,21 @@ impl From<CliMediaMode> for MediaMode {
 }
 
 impl Cli {
+    /// What may draw the window, from `--render` and `--no-gpu` together.
+    ///
+    /// `--no-gpu` also decides over a spelled-out `--render auto`: a launch
+    /// that finds the GPU full repeats its own command line plus `--no-gpu`.
+    pub fn render_mode(&self) -> Result<RenderMode, clap::Error> {
+        match (self.no_gpu, self.render) {
+            (false, mode) => Ok(mode),
+            (true, RenderMode::Auto | RenderMode::Cpu) => Ok(RenderMode::Cpu),
+            (true, RenderMode::Gpu) => Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "the argument '--no-gpu' cannot be used with '--render gpu'",
+            )),
+        }
+    }
+
     pub fn resolved_extensions(&self) -> Vec<String> {
         let media_mode = MediaMode::from(self.media);
         self.file_ext.as_deref().map_or_else(
@@ -178,6 +205,7 @@ mod tests {
             dry_run_delete: false,
             hidden: false,
             auto_next: false,
+            render: RenderMode::Auto,
             no_gpu: false,
         };
 
@@ -201,6 +229,7 @@ mod tests {
             dry_run_delete: false,
             hidden: false,
             auto_next: false,
+            render: RenderMode::Auto,
             no_gpu: false,
         };
 
@@ -222,9 +251,32 @@ mod tests {
     }
 
     #[test]
-    fn no_gpu_flag_parses() {
-        assert!(Cli::parse_from(["cullr", "--no-gpu"]).no_gpu);
-        assert!(!Cli::parse_from(["cullr"]).no_gpu);
+    fn render_mode_combines_both_options() {
+        let cases: [(&[&str], RenderMode); 7] = [
+            (&[], RenderMode::Auto),
+            (&["--render", "auto"], RenderMode::Auto),
+            (&["--render", "gpu"], RenderMode::Gpu),
+            (&["--render", "cpu"], RenderMode::Cpu),
+            (&["--no-gpu"], RenderMode::Cpu),
+            (&["--no-gpu", "--render", "cpu"], RenderMode::Cpu),
+            // What a restart at launch makes of an explicit default.
+            (&["--no-gpu", "--render", "auto"], RenderMode::Cpu),
+        ];
+        for (arguments, expected) in cases {
+            let cli = Cli::parse_from([&["cullr"], arguments].concat());
+
+            assert_eq!(cli.render_mode().unwrap(), expected, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn no_gpu_conflicts_with_rendering_on_the_gpu() {
+        let error = Cli::parse_from(["cullr", "--render", "gpu", "--no-gpu"])
+            .render_mode()
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        assert!(Cli::try_parse_from(["cullr", "--render", "tpu"]).is_err());
     }
 
     #[test]

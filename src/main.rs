@@ -1,10 +1,14 @@
 use anyhow::Context;
 use clap::Parser;
-use cullr::{cli::Cli, gui, software_gl};
+use cullr::{
+    cli::{Cli, RenderMode},
+    gui, software_gl,
+};
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    if cli.no_gpu {
+    let render_mode = cli.render_mode().unwrap_or_else(|error| error.exit());
+    if render_mode == RenderMode::Cpu {
         // SAFETY: nothing has started a thread or loaded OpenGL yet.
         unsafe { software_gl::force()? };
     }

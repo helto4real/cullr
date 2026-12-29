@@ -32,7 +32,7 @@ use crate::{
         draw_unsupported_file_message, left_elided_text, listed_directory_for_target,
         preferred_browser_index,
     },
-    cli::{Cli, CliViewMode},
+    cli::{Cli, CliViewMode, RenderMode},
     clipboard::{FilePaster, ImageClipboard, ImageCopyResult, PasteResult, system_image_writer},
     decode::{
         DecodedImage, capped_dimensions, decode_memory_limit, decode_rgba_capped_cancellable,
@@ -5370,6 +5370,7 @@ fn focus_playback_effect(
 }
 
 pub fn run(cli: Cli) -> Result<()> {
+    let render_mode = cli.render_mode()?;
     let mut app = prepare_launch(&cli)?;
     tracing::debug!(
         directory = %app.state.directory.display(),
@@ -5377,7 +5378,6 @@ pub fn run(cli: Cli) -> Result<()> {
         "opening"
     );
 
-    let no_gpu = cli.no_gpu;
     let options = eframe::NativeOptions {
         // Avoid the NVIDIA/Wayland swap_buffers wait observed during workspace switches.
         vsync: false,
@@ -5393,16 +5393,17 @@ pub fn run(cli: Cli) -> Result<()> {
         APP_IDENTITY,
         options,
         Box::new(move |cc| {
-            if no_gpu {
+            if render_mode == RenderMode::Cpu {
                 software_gl::verify(cc.gl.as_deref())?;
-            } else if let Some(free_bytes) = cc.gl.as_deref().and_then(vram::shortage_at_launch)
+            } else if render_mode == RenderMode::Auto
+                && let Some(free_bytes) = cc.gl.as_deref().and_then(vram::shortage_at_launch)
                 && software_gl::is_available()
             {
                 let free_mib = free_bytes / (1024 * 1024);
                 return Err(format!("only {free_mib} MiB of video memory is free").into());
             }
             app_started.set(true);
-            app.software_rendering = no_gpu;
+            app.software_rendering = render_mode == RenderMode::Cpu;
             app.attach_watcher(&cc.egui_ctx);
             app.start_launch_load();
             Ok(Box::new(app))
@@ -5411,7 +5412,11 @@ pub fn run(cli: Cli) -> Result<()> {
     let Err(error) = result else {
         return Ok(());
     };
-    if !no_gpu && !started.get() && is_gpu_failure(&error) && software_gl::is_available() {
+    if render_mode == RenderMode::Auto
+        && !started.get()
+        && is_gpu_failure(&error)
+        && software_gl::is_available()
+    {
         tracing::warn!(%error, "cannot use the GPU; restarting with --no-gpu");
         return Err(software_gl::relaunch());
     }
