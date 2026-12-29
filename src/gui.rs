@@ -169,8 +169,8 @@ fn request_background_repaint(enabled: &AtomicBool, request_repaint: impl FnOnce
     }
 }
 
-fn preview_scale(zoom_mode: ZoomMode, container_size: egui::Vec2, texture_size: egui::Vec2) -> f32 {
-    let fit_scale = (container_size.x / texture_size.x).min(container_size.y / texture_size.y);
+fn preview_scale(zoom_mode: ZoomMode, container_size: egui::Vec2, picture_size: egui::Vec2) -> f32 {
+    let fit_scale = (container_size.x / picture_size.x).min(container_size.y / picture_size.y);
     match zoom_mode {
         ZoomMode::Fit => fit_scale,
         ZoomMode::OriginalPixels => 1.0,
@@ -611,7 +611,7 @@ fn preview_decode_allowed(
 struct CachedTexture {
     handle: egui::TextureHandle,
     /// Size of the whole picture as displayed, before it was scaled down to
-    /// this texture. Tells how large another variant of it will be.
+    /// this texture. Decides how large it is drawn.
     source_size: (u32, u32),
 }
 
@@ -4234,21 +4234,14 @@ impl GuiApp {
         let name = entry.display_name.clone();
         let progress = self.active_video_progress_for(&entry.path);
 
-        let ready = self
+        let picture = self
             .active_video_for(&entry.path)
-            .and_then(|active| active.texture.as_ref())
-            .cloned()
-            .or_else(|| self.previews.get(&key).map(|cached| cached.handle.clone()))
+            .and_then(|active| active.texture.clone())
             .map(|handle| {
                 let size = handle.size_vec2();
                 (handle, size)
-            });
-        let explained = self.vram_failed.contains_key(&key) || self.failed.contains_key(&key);
-        let picture = if ready.is_none() && !explained {
-            self.preview_placeholder(&key)
-        } else {
-            ready
-        };
+            })
+            .or_else(|| self.cached_picture(&key));
 
         if let Some((handle, size)) = picture {
             let (container_rect, _response) =
@@ -4305,25 +4298,26 @@ impl GuiApp {
         }
     }
 
-    /// The best cached texture to show while the preview `key` is decoded,
-    /// with the size that preview will have, so that it is drawn exactly where
-    /// the preview will be.
-    fn preview_placeholder(&mut self, key: &TexKey) -> Option<(egui::TextureHandle, egui::Vec2)> {
-        let cap = key.variant.decode_cap(self.max_texture_side);
-        [Variant::Original, Variant::Fit, Variant::Thumb]
+    /// The best cached texture for the preview `key`, and the size to draw it
+    /// at. The size follows from the picture alone, so nothing moves when the
+    /// texture is replaced. An error takes the place of textures that are only
+    /// meant to be shown until the preview is there.
+    fn cached_picture(&mut self, key: &TexKey) -> Option<(egui::TextureHandle, egui::Vec2)> {
+        let explained = self.vram_failed.contains_key(key) || self.failed.contains_key(key);
+        let cached = [key.variant]
             .into_iter()
-            .filter(|variant| *variant != key.variant)
+            .chain([Variant::Original, Variant::Fit, Variant::Thumb])
+            .filter(|variant| *variant == key.variant || !explained)
             .find_map(|variant| {
-                let other = TexKey {
+                let key = TexKey {
                     variant,
                     ..key.clone()
                 };
-                self.textures(variant).get(&other).cloned()
-            })
-            .map(|cached| {
-                let (width, height) = capped_dimensions(cached.source_size, cap);
-                (cached.handle, egui::vec2(width as f32, height as f32))
-            })
+                self.textures(variant).get(&key).cloned()
+            })?;
+        let cap = key.variant.decode_cap(self.max_texture_side);
+        let (width, height) = capped_dimensions(cached.source_size, cap);
+        Some((cached.handle, egui::vec2(width as f32, height as f32)))
     }
 
     /// An empty view says so, unless media is still being looked for.
@@ -6025,7 +6019,7 @@ mod tests {
                 app.previews.put(
                     TexKey::for_entry(entry, variant, 0),
                     texture.clone(),
-                    (1, 1),
+                    (size[0] as u32, size[1] as u32),
                 );
             }
         }
@@ -6329,6 +6323,92 @@ mod tests {
                                 && (before.max - after.max).abs().max_elem() <= tolerance,
                             "{width}x{height} {extension}, {zoom:?} from {placeholder:?}: \
                              {before:?} became {after:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A frame of a window with this many points, `pixels_per_point` and the
+    /// texture limit of an ordinary graphics card.
+    fn window_frame(
+        app: &mut GuiApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        pixels_per_point: f32,
+        time: f64,
+    ) -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            max_texture_side: Some(16_384),
+            predicted_dt: 0.0,
+            time: Some(time),
+            ..Default::default()
+        };
+        let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        viewport.native_pixels_per_point = Some(pixels_per_point);
+        ctx.run(input, |ctx| app.update_impl(ctx))
+    }
+
+    #[test]
+    fn a_picture_is_drawn_by_its_own_size_whatever_the_texture_has() {
+        let window = egui::vec2(1280.0, 800.0);
+        for pixels_per_point in [0.75, 1.0, 1.5, 2.0] {
+            // Smaller than the pane, about as large, larger, exactly at the cap
+            // and beyond it, lying down and standing up.
+            for source_size in [
+                (120, 90),
+                (1264, 700),
+                (1265, 1900),
+                (3840, 2160),
+                (6000, 4000),
+                (3000, 9001),
+            ] {
+                for zoom in [
+                    ZoomMode::Fit,
+                    ZoomMode::OriginalPixelsMaxWindow,
+                    ZoomMode::OriginalPixels,
+                ] {
+                    for texture in [[16, 16], [1200, 800]] {
+                        let (mut app, queue, ctx) = many_images_app(1, 0, ViewMode::Preview);
+                        app.state.zoom_mode = zoom;
+                        let variant = app.preview_variant();
+                        let key = TexKey::for_entry(&app.state.entries[0], variant, 0);
+                        let mut result = decoded(0, texture);
+                        result.picture.as_mut().unwrap().source_size = source_size;
+                        queue.complete(key, result);
+
+                        let output = window_frame(&mut app, &ctx, window, pixels_per_point, 0.0);
+
+                        let (_, drawn) = drawn_picture(&output).unwrap();
+                        let pane = output
+                            .shapes
+                            .iter()
+                            .find_map(|clipped| match &clipped.shape {
+                                egui::Shape::Mesh(_) => Some(clipped.clip_rect),
+                                _ => None,
+                            })
+                            .unwrap();
+                        // A picture has a point for each pixel, of which there
+                        // are at most 3840 when it is fitted into the pane.
+                        let cap = if variant == Variant::Fit {
+                            3840
+                        } else {
+                            16_384
+                        };
+                        let (width, height) = capped_dimensions(source_size, cap);
+                        let size = egui::vec2(width as f32, height as f32);
+                        let fit = (pane.width() / size.x).min(pane.height() / size.y);
+                        let scale = match zoom {
+                            ZoomMode::Fit => fit,
+                            ZoomMode::OriginalPixelsMaxWindow => fit.min(1.0),
+                            ZoomMode::OriginalPixels => 1.0,
+                        };
+                        assert_eq!(
+                            drawn,
+                            egui::Rect::from_center_size(pane.center(), size * scale),
+                            "{source_size:?} in {zoom:?} at {pixels_per_point}"
                         );
                     }
                 }
