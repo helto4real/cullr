@@ -2467,6 +2467,8 @@ impl GuiApp {
             }
             if let Some(status) = terminal_status {
                 self.status = status;
+                // What follows the video may take egui a second pass to lay out.
+                ctx.request_repaint();
             }
             if !self.window_focused {
                 continue;
@@ -3210,14 +3212,22 @@ impl GuiApp {
         let video_repaint_enabled = Arc::clone(&self.live_refresh_repaint_enabled);
         self.video_repaint = Arc::new(move || {
             request_background_repaint(&video_repaint_enabled, || {
-                video_repaint_ctx.request_repaint()
+                // egui paints twice for a request without a delay. That would
+                // double the cost of playback, which the CPU notices.
+                video_repaint_ctx.request_repaint_after(Duration::from_nanos(1));
             });
         });
+        let decode_repaint_ctx = ctx.clone();
+        let decode_repaint_enabled = Arc::clone(&self.live_refresh_repaint_enabled);
         *self
             .decoder
             .repaint
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&self.video_repaint);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(move || {
+            request_background_repaint(&decode_repaint_enabled, || {
+                decode_repaint_ctx.request_repaint();
+            });
+        });
         let signal = Arc::clone(&self.decoder.repaint);
         self.refresh.get_or_insert_with(|| {
             RefreshService::new(Arc::clone(&self.live_refresh_suspended), move || {
